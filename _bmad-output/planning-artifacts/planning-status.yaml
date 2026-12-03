@@ -1,20 +1,21 @@
 date: 2026-12-03
-stage: story-1.1-reviewed-awaiting-user-acceptance
+stage: story-1.2-implementation-ready-for-review
 bmad_version: 6.12.4
-branch: codex/story-1-1
+branch: codex/story-1-2
 implementation_authorized: true
 training_api_called: false
 architecture_approval: approved-2026-12-03
 plan_approval: approved-2026-12-03
 formal_epics_workflow: existing-plan-adopted-by-user
 sprint_planning: generated-3-epics-7-stories
-independent_review: completed-one-explicitly-authorized-subagent-all-findings-fixed
+independent_review: story-1.2-awaiting-explicit-reviewer-authorization
+story_1_1_acceptance: accepted-and-merged-by-user
 manual_ui_acceptance: pending
 real_run: pending-user-only
-next_action: Story 1.1 implementation and independent review complete; user acceptance and next-story command pending
+next_action: Complete independent review of Story 1.2; no next Story automatically
 proposed_stories:
-  '1.1': review
-  '1.2': backlog
+  '1.1': done
+  '1.2': review
   '2.1': backlog
   '2.2': backlog
   '2.3': backlog
