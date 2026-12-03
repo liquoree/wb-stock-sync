@@ -81,6 +81,15 @@
 - Ручная приёмка и совместимость схемы essentq остаются ожидающими; пользовательский реальный preflight не выполнялся и требует отдельного разрешения.
 - Targeted подтверждение тем же независимым reviewer: все исправления resolved, новых findings нет. Следующий шаг — пользовательская приёмка Story 2.1. Story 2.2 не начинать автоматически. Ветка `codex/story-2-1`; локальный commit после закрытия ревью, без push.
 
+## 04.12.2026 — Story 2.2: ограниченная доставка и readback
+
+- Добавлены per-client async rate limiter-ы для всех Marketplace/Content вызовов, общая пауза после 429, `Retry-After` seconds/HTTP-date, bounded retries/deadline и delivery workers до настроенного предела. Перед каждым PUT проверяется неизменность и свежесть снимка; readback решает результат по каждому `chrtId`, а потерянный ответ сначала сверяется чтением.
+- README обновлён: Story 2.1 отмечена как объединённая в main, Story 2.2 описана как библиотечная доставка; CLI, scheduler, history и UI не заявлены готовыми. Одобренная пользователем правка `CODEX_START_PROMPT.md` вошла в коммит Story 2.2.
+- Независимое ревью: Blind Hunter, Edge Case Hunter, Verification Gap Reviewer и Acceptance Auditor. Шесть подтверждённых находок исправлены и протестированы; шесть замечаний отклонены с обоснованием в BMAD spec. Стартовый дифф был 12 файлов, 1423 добавления/45 удалений.
+- Автоматические проверки после исправлений: `uv --cache-dir "$env:TEMP/wb-stock-sync-uv-cache" run --locked --offline pytest` — **262 passed**; Ruff check/format check passed; strict mypy passed (15 source files). Все API-вызовы в тестах через fake transport; учебные API не вызывались.
+- Ручная приёмка: не требуется для этой Story. Реальных preflight/write не выполнялось.
+- Следующий шаг: пользователь выполняет push ветки после проверки локальных коммитов; затем ждать явного указания перед началом Story 2.3. Агент push не выполняет.
+
 ## Шаблон следующей записи
 
 Дата и этап / Story:

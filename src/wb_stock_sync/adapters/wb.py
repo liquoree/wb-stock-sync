@@ -1,13 +1,22 @@
 """Strict, allowlisted Wildberries API contract over configured hosts."""
 
+import asyncio
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
 
-from wb_stock_sync.adapters.http import create_client
+from wb_stock_sync.adapters.http import NetworkDisabledError, create_client
+from wb_stock_sync.adapters.rate_limit import (
+    AsyncRateLimiter,
+    AsyncSleep,
+    RateLimitDeadlineExceeded,
+)
 from wb_stock_sync.domain.csv_rules import Candidate
 from wb_stock_sync.domain.mapping import (
     MAX_CHRT_ID,
@@ -23,13 +32,41 @@ MAX_CATALOG_PAGES = 10_000
 MAX_WAREHOUSE_ID = 2**63 - 1
 
 
+def parse_retry_after(value: str | None, *, now: float) -> float | None:
+    """Parse Retry-After seconds or HTTP-date without retaining the header value."""
+    if value is None:
+        return None
+    raw = value.strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            target = parsedate_to_datetime(raw)
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=UTC)
+            seconds = target.timestamp() - now
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
 class WBApiError(RuntimeError):
     """Safe API failure containing no request, response, header, or body data."""
 
-    def __init__(self, operation: str, reason_code: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        operation: str,
+        reason_code: str,
+        status_code: int | None = None,
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         self.operation = operation
         self.reason_code = reason_code
         self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
         suffix = f" HTTP {status_code}" if status_code is not None else ""
         super().__init__(f"WB API {operation}: {reason_code}{suffix}")
 
@@ -57,9 +94,20 @@ class WBApi:
         transport: httpx.MockTransport | None = None,
         allow_network: bool = False,
         monotonic: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        sleep: AsyncSleep = asyncio.sleep,
     ) -> None:
         self.settings = settings
         self._clock = monotonic
+        self.clock = monotonic
+        self.wall_clock = wall_clock
+        self.sleep = sleep
+        self._marketplace_limiter = AsyncRateLimiter(
+            settings.marketplace_interval, clock=monotonic, sleep=sleep
+        )
+        self._content_limiter = AsyncRateLimiter(
+            settings.content_interval, clock=monotonic, sleep=sleep
+        )
         self._content = create_client(
             settings,
             base_url=settings.content_url,
@@ -85,12 +133,15 @@ class WBApi:
         await self._content.aclose()
         await self._marketplace.aclose()
 
-    async def verify_warehouse(self) -> Warehouse:
+    async def pause_marketplace_for(self, seconds: float) -> None:
+        await self._marketplace_limiter.pause_for(seconds)
+
+    async def verify_warehouse(self, *, deadline: float | None = None) -> Warehouse:
         self._verified_warehouse_id = None
         warehouse_id = self.settings.warehouse_id
         if warehouse_id is None:
             raise WBApiError("warehouses", "warehouse_id_required")
-        payload = await self._request("marketplace", "GET", "/api/v3/warehouses")
+        payload = await self._request("marketplace", "GET", "/api/v3/warehouses", deadline=deadline)
         if not isinstance(payload, list):
             raise WBApiError("warehouses", "invalid_response_schema")
         warehouses: list[Warehouse] = []
@@ -136,7 +187,14 @@ class WBApi:
             report = map_candidates(candidates, catalog)
         return report
 
-    async def update_stocks(self, operations: Sequence[StockOperation]) -> None:
+    async def update_stocks(
+        self,
+        operations: Sequence[StockOperation],
+        *,
+        deadline: float | None = None,
+        before_send: Callable[[], None] | None = None,
+        on_send: Callable[[], None] | None = None,
+    ) -> None:
         warehouse_id = self._require_verified_warehouse_id("update_stocks")
         self._validate_batch(operations, "update_stocks")
         seen: set[int] = set()
@@ -158,9 +216,14 @@ class WBApi:
             f"/api/v3/stocks/{warehouse_id}",
             json={"stocks": stocks},
             expected_status=204,
+            deadline=deadline,
+            before_send=before_send,
+            on_send=on_send,
         )
 
-    async def read_stocks(self, chrt_ids: Sequence[int]) -> tuple[InventoryStock, ...]:
+    async def read_stocks(
+        self, chrt_ids: Sequence[int], *, deadline: float | None = None
+    ) -> tuple[InventoryStock, ...]:
         warehouse_id = self._require_verified_warehouse_id("read_stocks")
         self._validate_batch(chrt_ids, "read_stocks")
         if any(type(chrt_id) is not int or not 1 <= chrt_id <= MAX_CHRT_ID for chrt_id in chrt_ids):
@@ -172,6 +235,7 @@ class WBApi:
             "POST",
             f"/api/v3/stocks/{warehouse_id}",
             json={"chrtIds": list(chrt_ids)},
+            deadline=deadline,
         )
         if not isinstance(payload, dict) or not isinstance(payload.get("stocks"), list):
             raise WBApiError("read_stocks", "invalid_response_schema")
@@ -300,14 +364,61 @@ class WBApi:
         *,
         json: object | None = None,
         expected_status: int = 200,
+        deadline: float | None = None,
+        before_send: Callable[[], None] | None = None,
+        on_send: Callable[[], None] | None = None,
     ) -> Any:
         self._assert_allowlisted(api, method, path, json)
         client = self._content if api == "content" else self._marketplace
         operation = "cards_list" if api == "content" else "marketplace"
+        limiter = self._content_limiter if api == "content" else self._marketplace_limiter
         try:
-            response = await client.request(method, path, json=json)
+            await limiter.acquire(deadline=deadline)
+        except RateLimitDeadlineExceeded:
+            raise WBApiError(operation, "deadline_exceeded") from None
+        if deadline is not None and self._clock() >= deadline:
+            raise WBApiError(operation, "deadline_exceeded")
+        if before_send is not None:
+            before_send()
+        request_timeout: httpx.Timeout | None = None
+        if deadline is not None:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise WBApiError(operation, "deadline_exceeded")
+            request_timeout = httpx.Timeout(
+                timeout=min(self.settings.request_timeout, remaining),
+                connect=min(self.settings.connect_timeout, remaining),
+                pool=min(self.settings.pool_timeout, remaining),
+            )
+        if on_send is not None:
+            on_send()
+        try:
+            if request_timeout is None:
+                response = await client.request(method, path, json=json)
+            else:
+                response = await client.request(method, path, json=json, timeout=request_timeout)
         except httpx.RequestError:
             raise WBApiError(operation, "request_failed") from None
+        except NetworkDisabledError:
+            raise WBApiError(operation, "network_disabled") from None
+        if response.status_code == 429:
+            retry_after = parse_retry_after(
+                response.headers.get("Retry-After"), now=self.wall_clock()
+            )
+            pause = retry_after
+            if pause is None:
+                pause = (
+                    self.settings.content_interval
+                    if api == "content"
+                    else self.settings.marketplace_interval
+                )
+            await limiter.pause_for(pause)
+            raise WBApiError(
+                operation,
+                "http_error",
+                response.status_code,
+                retry_after_seconds=retry_after,
+            )
         if response.status_code != expected_status:
             raise WBApiError(operation, "http_error", response.status_code)
         if expected_status == 204:
