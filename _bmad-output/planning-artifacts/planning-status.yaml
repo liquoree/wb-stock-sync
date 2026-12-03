@@ -1,0 +1,21 @@
+date: 2026-12-03
+stage: planning-draft-awaiting-user
+bmad_version: 6.12.4
+branch: codex/planning-bmad
+implementation_authorized: false
+training_api_called: false
+architecture_approval: pending
+plan_approval: pending
+formal_epics_workflow: pending-input-approval
+sprint_planning: not-started
+manual_ui_acceptance: pending
+real_run: pending-user-only
+next_action: Review draft PRD, architecture and proposed stories with user; no build before approval
+proposed_stories:
+  1.1: proposed
+  1.2: proposed
+  2.1: proposed
+  2.2: proposed
+  2.3: proposed
+  3.1: proposed
+  3.2: proposed

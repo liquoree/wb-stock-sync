@@ -46,3 +46,8 @@ Thumbs.db
 /rollout-*.jsonl
 /wb-stock-sync*.zip
 /codex-sessions*.zip
+
+# Personal BMAD answers / overrides (team defaults remain versioned)
+/_bmad/config.user.toml
+/_bmad/custom/*.user.toml
+/.agents/skills/**/customize.user.toml

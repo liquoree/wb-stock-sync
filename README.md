@@ -75,7 +75,11 @@ WB Stock Sync должен автоматизировать этот проце�
 
 Сервис пока не реализован. Команда запуска, настройки, перечень реализованных функций, известные ограничения и способ подтверждения первого запуска (если понадобится) будут добавлены после реализации. Не считать текущий README инструкцией для запуска готового сервиса.
 
-Порядок финальной проверки, сохранения сессий ИИ и упаковки проекта описан в [docs/SUBMISSION.md](../Downloads/wb-stock-sync-starter-v2/wb-stock-sync-starter/docs/SUBMISSION.md).
+Порядок финальной проверки, сохранения сессий ИИ и упаковки проекта описан в [docs/SUBMISSION.md](docs/SUBMISSION.md).
+
+BMAD Core + BMM **6.12.4** установлен для Codex (29 проектных Skills в `.agents/skills/`, без дополнительных модулей). Версию не обновлять без согласования. Настройка выполнялась официальным `npx --yes bmad-method@6.12.4 install` с выбором `bmm` и `codex`.
+
+Проект на согласование: [PRD](_bmad-output/planning-artifacts/prds/prd-wb-stock-sync-2026-12-03/prd.md), [архитектура](_bmad-output/planning-artifacts/architecture/architecture-wb-stock-sync-2026-12-03/ARCHITECTURE-SPINE.md), [решение и тестовая стратегия](_bmad-output/planning-artifacts/architecture/architecture-wb-stock-sync-2026-12-03/solution-design.md), [7 предлагаемых Stories](_bmad-output/planning-artifacts/epics.md). Состояние возобновления — `_bmad-output/planning-artifacts/planning-status.yaml`. Документы draft; реализация и реальный API ещё не разрешены.
 
 ## Исходные материалы
 

@@ -17,6 +17,11 @@
 
 ## Методология
 
+- BMAD Core + BMM закреплены на **6.12.4**; интеграция Codex: `.agents/skills/`. Не обновлять автоматически до v7.
+- Возобновление: `_bmad-output/planning-artifacts/planning-status.yaml`, затем `docs/DEVELOPMENT_LOG.md` и только связанные документы. Draft не означает согласование и не разрешает build.
+- Фактические Skills подготовки: `bmad-prd`, `bmad-architecture`, `bmad-create-epics-and-stories`, `bmad-sprint-planning`; перед применением читать соответствующий `SKILL.md`. Установленные Skills не отменяют запреты этого файла, включая запрет субагентов без отдельного запроса.
+- Скрипты BMAD запускаются через `uv run _bmad/scripts/...`. В Windows sandbox при отказе записи в стандартный кэш работает `uv --cache-dir "$env:TEMP/wb-stock-sync-uv-cache" run ...`. Не выводить персональные конфиги и сессии в контекст.
+
 -   Используй установленную в этом репозитории версию BMAD.
 -   Следуй фактическим инструкциям установленных Skills и workflows.
 -   Не выдумывай названия Skills или команды.
