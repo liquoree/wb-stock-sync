@@ -13,7 +13,7 @@ story_2_1_spec: done
 story_1_1_acceptance: accepted-and-merged-by-user
 manual_ui_acceptance: pending
 real_run: pending-user-only
-next_action: Local commit Story 2.2 and the user-approved CODEX_START_PROMPT.md edit; independent review remains pending user authorization; do not push
+next_action: Obtain separate user authorization for one independent Story 2.2 reviewer; triage findings and update the status; do not push
 proposed_stories:
   '1.1': done
   '1.2': review
