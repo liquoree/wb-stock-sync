@@ -4,10 +4,10 @@ type: architecture-spine
 purpose: discussion
 altitude: feature
 paradigm: layered modular monolith
-status: draft
+status: final
 created: 2026-12-03
 updated: 2026-12-03
-approval: pending
+approval: approved-2026-12-03
 sources: [../../../../REQUIREMENTS.md]
 companions: [solution-design.md]
 ---
@@ -16,7 +16,7 @@ companions: [solution-design.md]
 
 ## Design Paradigm
 
-Модульный монолит со слоями: domain (CSV и правила) ← application (оркестратор) ← adapters (HTTP, SQLite, файлы, CLI и Web). Domain не импортирует HTTP или Web. Подробности и основания — в memlog и solution-design.md. Все предлагаемые решения требуют согласования; установленные запреты обязательны уже сейчас.
+Модульный монолит со слоями: domain (CSV и правила) ← application (оркестратор) ← adapters (HTTP, SQLite, файлы, CLI и Web). Domain не импортирует HTTP или Web. Подробности и основания — в memlog и solution-design.md. Архитектура и описанные допущения утверждены пользователем 03.12.2026; реальные запросы API отдельно не разрешены.
 
 ## Invariants & Rules
 
