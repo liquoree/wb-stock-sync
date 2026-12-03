@@ -3,8 +3,9 @@
 Локальный сервис для автоматической синхронизации остатков товаров FBS с
 учебным API Wildberries.
 
-**Статус проекта:** подготовка и проектирование. Реализация ещё не
-начата.
+**Статус проекта:** архитектура и план утверждены 03.12.2026. Реализовано
+безопасное основание Story 1.1; независимое ревью ожидается. Синхронизация
+остатков пока не реализована.
 
 ## О проекте
 
@@ -34,9 +35,9 @@ WB Stock Sync должен автоматизировать этот проце�
 
 ## Технологии
 
-Окончательный стек будет выбран на этапе архитектуры BMAD. Предпочтение
---- компактному Python-приложению с одной страницей мониторинга.
-Отдельный frontend-репозиторий не предполагается.
+Утверждён компактный Python-процесс с FastAPI, HTTPX, SQLite и серверным
+Jinja2 HTML. В Story 1.1 установлены только HTTPX и инструменты QA;
+FastAPI, SQLite-история и страница появятся в соответствующих Stories.
 
 ## Структура репозитория
 
@@ -73,13 +74,75 @@ WB Stock Sync должен автоматизировать этот проце�
 
 ## Запуск и текущее состояние
 
-Сервис пока не реализован. Команда запуска, настройки, перечень реализованных функций, известные ограничения и способ подтверждения первого запуска (если понадобится) будут добавлены после реализации. Не считать текущий README инструкцией для запуска готового сервиса.
+Нужен установленный [uv](https://docs.astral.sh/uv/getting-started/installation/).
+В корне репозитория выполните одну команду:
+
+```powershell
+uv run --locked wb-stock-sync
+```
+
+uv использует Python **3.12.12** из `.python-version`, создаёт `.venv` и
+устанавливает закреплённые зависимости из `uv.lock`. Первый запуск может
+потребовать интернет для Python и пакетов. Токен и подтверждение для
+безопасного запуска не нужны.
+
+Ожидаемый результат: JSON со статусом `configuration_ok`, `dry_run: true`,
+`network_enabled: false`, `synchronization_implemented: false`; exit code 0.
+Это успешная проверка конфигурации, а не отчёт о синхронизации.
+
+```powershell
+uv run --locked wb-stock-sync --help
+uv run --locked wb-stock-sync --mode once
+```
+
+Реализованы typed settings, проверка назначенных учебных HTTPS хостов и
+числовых границ, безопасные ошибки, очистка чувствительного текста/структур
+и фабрика HTTP-клиента. По умолчанию transport запрещает сеть; в тестах
+допускается только MockTransport. Редиректы и наследование proxy-настроек
+окружения отключены. Учебный API в разработке не вызывался.
+
+CSV, API-методы, расписание, readback, история и UI ещё не реализованы —
+это следующие Stories утверждённого плана. Значения `periodic` и `monitor`
+пока только проверяются как настройки, не запускают цикл/сервер.
+`DRY_RUN=false` возвращает ошибку, а не выполняет запросы.
+
+### Настройки и безопасный ввод
+
+Шаблон имён и значений без секретов — `.env.example`. На этом этапе
+приложение читает **только переменные окружения**, `.env` автоматически не
+загружает. Не передавайте токен аргументом командной строки или через чат.
+Для текущего безопасного запуска он вообще не нужен.
+
+Настройки по умолчанию: `MODE=once`, `DRY_RUN=true`, файл `samples/stocks.csv`,
+опрос 60 секунд, порог 3600 секунд, конкурентность 20, пакет 1000, до 3
+попыток, deadline 180 секунд. Эти параметры валидируются, но синхронизация
+ещё не использует их. Сетевой режим в будущем потребует непустого
+`WB_TOKEN` и явного положительного `WB_WAREHOUSE_ID`; реальные вызовы
+требуют отдельного разрешения пользователя.
+
+Exit codes этого этапа: **0** — конфигурация корректна/показана справка;
+**3** — неверная конфигурация/аргументы или нереализованный сетевой режим;
+**4** — внутренняя ошибка без вывода traceback и секретных данных.
+
+### Автоматические проверки
+
+```powershell
+uv run --locked pytest
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked mypy src
+```
+
+Тесты блокируют внешние сокеты; HTTP-тесты используют fake transport.
+На Windows внутренний socketpair asyncio разрешён только внутри stdlib.
+В ограниченном sandbox Codex для этих тестов может требоваться разрешение
+на локальный loopback. Установленные BMAD Skills исключены из Ruff.
 
 Порядок финальной проверки, сохранения сессий ИИ и упаковки проекта описан в [docs/SUBMISSION.md](docs/SUBMISSION.md).
 
 BMAD Core + BMM **6.12.4** установлен для Codex (29 проектных Skills в `.agents/skills/`, без дополнительных модулей). Версию не обновлять без согласования. Настройка выполнялась официальным `npx --yes bmad-method@6.12.4 install` с выбором `bmm` и `codex`.
 
-Проект на согласование: [PRD](_bmad-output/planning-artifacts/prds/prd-wb-stock-sync-2026-12-03/prd.md), [архитектура](_bmad-output/planning-artifacts/architecture/architecture-wb-stock-sync-2026-12-03/ARCHITECTURE-SPINE.md), [решение и тестовая стратегия](_bmad-output/planning-artifacts/architecture/architecture-wb-stock-sync-2026-12-03/solution-design.md), [7 предлагаемых Stories](_bmad-output/planning-artifacts/epics.md). Состояние возобновления — `_bmad-output/planning-artifacts/planning-status.yaml`. Документы draft; реализация и реальный API ещё не разрешены.
+Утверждённый пакет: [PRD](_bmad-output/planning-artifacts/prds/prd-wb-stock-sync-2026-12-03/prd.md), [архитектура](_bmad-output/planning-artifacts/architecture/architecture-wb-stock-sync-2026-12-03/ARCHITECTURE-SPINE.md), [решение и тестовая стратегия](_bmad-output/planning-artifacts/architecture/architecture-wb-stock-sync-2026-12-03/solution-design.md), [7 Stories](_bmad-output/planning-artifacts/epics.md). Состояние возобновления — `_bmad-output/planning-artifacts/planning-status.yaml` и `_bmad-output/implementation-artifacts/sprint-status.yaml`. Согласование плана разрешило Story 1.1; реальный API отдельно не разрешён.
 
 ## Исходные материалы
 
