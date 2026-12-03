@@ -6,6 +6,7 @@ from wb_stock_sync.settings import (
     COMMON_URL,
     CONTENT_URL,
     MARKETPLACE_URL,
+    MAX_INTEGER,
     ConfigurationError,
     Mode,
     Settings,
@@ -108,3 +109,26 @@ def test_direct_construction_also_validates() -> None:
         replace(Settings(), max_concurrency=21)
     with pytest.raises(ConfigurationError):
         replace(Settings(), dry_run=False)
+
+
+@pytest.mark.parametrize("name", ["STOCKS_FILE_PATH", "DATA_DIR", "LOG_DIR"])
+@pytest.mark.parametrize("value", ["", "   ", "path\0name"])
+def test_empty_or_invalid_path_is_rejected(name: str, value: str) -> None:
+    with pytest.raises(ConfigurationError, match=name):
+        Settings.from_env({name: value})
+
+
+@pytest.mark.parametrize("warehouse", [1000000000, MAX_INTEGER])
+def test_positive_int64_warehouse_is_consistent(warehouse: int) -> None:
+    assert Settings.from_env({"WB_WAREHOUSE_ID": str(warehouse)}).warehouse_id == warehouse
+    assert Settings(warehouse_id=warehouse).warehouse_id == warehouse
+
+
+def test_out_of_range_warehouse_and_long_numeric_input_are_safe() -> None:
+    with pytest.raises(ConfigurationError, match="не больше"):
+        Settings.from_env({"WB_WAREHOUSE_ID": str(MAX_INTEGER + 1)})
+    with pytest.raises(ConfigurationError, match="не больше"):
+        Settings(warehouse_id=MAX_INTEGER + 1)
+    with pytest.raises(ConfigurationError, match="не больше"):
+        Settings.from_env({"SYNC_INTERVAL_SECONDS": "9" * 5000})
+    assert Settings.from_env({"WB_WAREHOUSE_ID": "0" * 5000 + "1"}).warehouse_id == 1

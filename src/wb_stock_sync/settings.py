@@ -10,6 +10,7 @@ from pathlib import Path
 CONTENT_URL = "https://content-api.essentq.ru"
 MARKETPLACE_URL = "https://marketplace-api.essentq.ru"
 COMMON_URL = "https://common-api.essentq.ru"
+MAX_INTEGER = 2**63 - 1
 
 
 class ConfigurationError(ValueError):
@@ -24,9 +25,21 @@ class Mode(StrEnum):
 
 def positive_int(env: Mapping[str, str], name: str, default: int) -> int:
     raw = env.get(name, str(default))
-    if not re.fullmatch(r"[0-9]{1,9}", raw) or int(raw) <= 0:
+    if not re.fullmatch(r"[0-9]+", raw):
         raise ConfigurationError(f"{name}: требуется положительное целое число")
-    return int(raw)
+    normalized = raw.lstrip("0") or "0"
+    if len(normalized) > 19 or int(normalized) > MAX_INTEGER:
+        raise ConfigurationError(f"{name}: значение должно быть не больше {MAX_INTEGER}")
+    if int(normalized) <= 0:
+        raise ConfigurationError(f"{name}: требуется положительное целое число")
+    return int(normalized)
+
+
+def _configured_path(env: Mapping[str, str], name: str, default: str) -> Path:
+    raw = env.get(name, default)
+    if not raw.strip() or "\0" in raw:
+        raise ConfigurationError(f"{name}: требуется непустой путь без NUL")
+    return Path(raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +94,8 @@ class Settings:
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ConfigurationError(f"{name}: требуется положительное целое число")
+            if value > MAX_INTEGER:
+                raise ConfigurationError(f"{name}: значение должно быть не больше {MAX_INTEGER}")
         for name, amount, maximum in (
             ("MAX_CONCURRENCY", self.max_concurrency, 20),
             ("BATCH_SIZE", self.batch_size, 1000),
@@ -98,6 +113,10 @@ class Settings:
             type(self.warehouse_id) is not int or self.warehouse_id <= 0
         ):
             raise ConfigurationError("WB_WAREHOUSE_ID: требуется положительное целое число")
+        if self.warehouse_id is not None and self.warehouse_id > MAX_INTEGER:
+            raise ConfigurationError(
+                f"WB_WAREHOUSE_ID: значение должно быть не больше {MAX_INTEGER}"
+            )
         if not self.dry_run and self.mode != Mode.MONITOR:
             if not self.token.strip() or any(
                 ord(char) < 33 or ord(char) > 126 for char in self.token
@@ -130,7 +149,7 @@ class Settings:
             content_url=source.get("WB_CONTENT_API_BASE_URL", CONTENT_URL),
             marketplace_url=source.get("WB_MARKETPLACE_API_BASE_URL", MARKETPLACE_URL),
             common_url=source.get("WB_COMMON_API_BASE_URL", COMMON_URL),
-            stocks_file=Path(source.get("STOCKS_FILE_PATH", "samples/stocks.csv")),
+            stocks_file=_configured_path(source, "STOCKS_FILE_PATH", "samples/stocks.csv"),
             sync_interval=positive_int(source, "SYNC_INTERVAL_SECONDS", 60),
             stale_after=positive_int(source, "STALE_FILE_AFTER_SECONDS", 3600),
             max_concurrency=positive_int(source, "MAX_CONCURRENCY", 20),
@@ -143,8 +162,8 @@ class Settings:
             request_timeout=positive_int(source, "REQUEST_TIMEOUT_SECONDS", 20),
             pool_timeout=positive_int(source, "POOL_TIMEOUT_SECONDS", 5),
             mapping_ttl=positive_int(source, "MAPPING_TTL_SECONDS", 900),
-            data_dir=Path(source.get("DATA_DIR", "data")),
-            log_dir=Path(source.get("LOG_DIR", "logs")),
+            data_dir=_configured_path(source, "DATA_DIR", "data"),
+            log_dir=_configured_path(source, "LOG_DIR", "logs"),
             csv_encoding=source.get("CSV_ENCODING", "utf-8-sig"),
             log_level=source.get("LOG_LEVEL", "INFO"),
         )

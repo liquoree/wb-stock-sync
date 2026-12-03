@@ -59,14 +59,57 @@ def test_help_and_mode() -> None:
     assert json.loads(invoke({}, ["--mode", "periodic"])[1])["mode"] == "periodic"
 
 
-def test_module_and_legacy_entry_point_do_not_read_dotenv(tmp_path: Path) -> None:
+def test_module_and_legacy_entry_point_do_not_read_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Только искусственный .env в pytest tmpdir; пользовательский файл не открывается.
     (tmp_path / ".env").write_text("DRY_RUN=false\nMODE=invalid\n", encoding="utf-8")
-    env = {key: value for key, value in os.environ.items() if not key.startswith("WB_")}
-    env.update({"DRY_RUN": "true", "MODE": "once", "PYTHONIOENCODING": "utf-8"})
+    root = Path(__file__).resolve().parents[1]
+    # Имена берём из публичного шаблона, не читаем пользовательский .env.
+    config_keys = {
+        line.partition("=")[0]
+        for line in (root / ".env.example").read_text(encoding="utf-8").splitlines()
+        if "=" in line and not line.startswith("#")
+    }
+    monkeypatch.setenv("LOG_LEVEL", "fixture-invalid")
+    monkeypatch.setenv("MAX_CONCURRENCY", "fixture-invalid")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("WB_") and key not in config_keys
+    }
+    env.update(
+        {
+            "DRY_RUN": "true",
+            "MODE": "once",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONPATH": str(root / "tests" / "subprocess_guard"),
+        }
+    )
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import socket; "
+            "assert socket.getaddrinfo.__module__ == 'sitecustomize'; "
+            "socket.getaddrinfo('example.invalid', 443)",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert probe.returncode != 0 and "subprocess-network-disabled" in probe.stderr
+    console = Path(sys.executable).with_name(
+        "wb-stock-sync.exe" if os.name == "nt" else "wb-stock-sync"
+    )
+    assert console.is_file(), "Документированная console-команда должна быть установлена"
     for command in (
         [sys.executable, "-m", "wb_stock_sync"],
-        [sys.executable, str(Path(__file__).resolve().parents[1] / "main.py")],
+        [sys.executable, str(root / "main.py")],
+        [str(console)],
     ):
         result = subprocess.run(
             command,

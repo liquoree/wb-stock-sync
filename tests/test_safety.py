@@ -3,6 +3,8 @@ import json
 import logging
 from urllib.parse import quote
 
+import pytest
+
 from wb_stock_sync.safety import MASK, RedactingFormatter, Redactor
 
 
@@ -51,3 +53,47 @@ def test_logging_args_and_traceback_are_cleaned() -> None:
         logger.exception("request %s", "fixture-secret")
     assert "fixture-secret" not in stream.getvalue()
     assert MASK in stream.getvalue()
+
+
+@pytest.mark.parametrize("secret", ['fixture"tail', "fixture\\tail", "fixture\ttail"])
+def test_json_escaped_known_secret_is_removed(secret: str) -> None:
+    redactor = Redactor(secret)
+    payload = json.dumps({"echo": secret, "status": 200})
+    assert json.loads(redactor.text(payload)) == {"echo": MASK, "status": 200}
+    assert secret not in redactor.text("response=" + payload)
+    assert json.dumps(secret)[1:-1] not in redactor.text("response=" + payload)
+
+
+def test_json_unknown_secret_with_escape_preserves_other_fields() -> None:
+    payload = '{"token":"prefix\\"suffix-secret", "status":200, "duration":1}'
+    cleaned = json.loads(Redactor().text(payload))
+    assert cleaned == {"token": MASK, "status": 200, "duration": 1}
+    assert "suffix-secret" not in Redactor().text("response=" + payload)
+
+
+def test_json_header_cleaning_preserves_diagnostics() -> None:
+    payload = '{"Authorization":"Bearer fixture", "status":200,"duration":1}'
+    assert json.loads(Redactor().text(payload)) == {
+        "Authorization": MASK,
+        "status": 200,
+        "duration": 1,
+    }
+
+
+def test_header_pair_sequences_are_redacted() -> None:
+    headers = [("Cookie", "sid=fixture-cookie"), ("Content-Type", "application/json")]
+    assert json.loads(Redactor().json(headers)) == [
+        ["Cookie", MASK],
+        ["Content-Type", "application/json"],
+    ]
+    assert Redactor().clean({"header": ("Authorization", "Bearer fixture")}) == {
+        "header": ["Authorization", MASK]
+    }
+
+
+@pytest.mark.parametrize("secret", ['["fixture-secret"]', '{"echo": 123}', '"fixture-secret"'])
+def test_known_json_shaped_secret_cannot_bypass_redaction(secret: str) -> None:
+    redactor = Redactor(secret)
+    assert redactor.text(secret) == MASK
+    assert secret not in redactor.json(json.loads(secret))
+    assert secret not in redactor.text("response=" + secret)

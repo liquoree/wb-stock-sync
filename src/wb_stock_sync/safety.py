@@ -8,12 +8,11 @@ from urllib.parse import quote, quote_plus
 
 MASK = "[REDACTED]"
 SENSITIVE = re.compile(r"authorization|cookie|token|secret|apikey|password", re.I)
-HEADER = re.compile(
-    r"""(?im)["']?\b(authorization|proxy-authorization|cookie|set-cookie)["']?\s*[:=][^\r\n]*"""
-)
+HEADER = re.compile(r"(?im)\b(authorization|proxy-authorization|cookie|set-cookie)\s*[:=][^\r\n]*")
 ASSIGNMENT = re.compile(
-    r"""(?i)(["']?(?:[\w-]*(?:token|secret|password)[\w-]*|api[-_]?key)["']?\s*[:=]\s*)"""
-    r"""("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}&]+)"""
+    r"""(?i)(["']?(?:[\w-]*(?:token|secret|password)[\w-]*|api[-_]?key|"""
+    r"""authorization|proxy-authorization|cookie|set-cookie)["']?\s*[:=]\s*)"""
+    r"""("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}&]+)"""
 )
 
 
@@ -24,15 +23,32 @@ class Redactor:
                 variant
                 for secret in secrets
                 if secret
-                for variant in (secret, quote(secret, safe=""), quote_plus(secret))
+                for variant in (
+                    secret,
+                    quote(secret, safe=""),
+                    quote_plus(secret),
+                    json.dumps(secret, ensure_ascii=True)[1:-1],
+                    json.dumps(secret, ensure_ascii=False)[1:-1],
+                )
             },
             key=len,
             reverse=True,
         )
 
-    def text(self, value: str) -> str:
+    def _replace_known(self, value: str) -> str:
         for secret in self._secrets:
             value = value.replace(secret, MASK)
+        return value
+
+    def text(self, value: str) -> str:
+        value = self._replace_known(value)
+        # JSON разбирается до regex: сохраняем безопасные поля и корректное экранирование.
+        try:
+            parsed = json.loads(value)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            return self.json(parsed)
         value = HEADER.sub(lambda match: f"{match.group(1)}: {MASK}", value)
         return ASSIGNMENT.sub(lambda match: f"{match.group(1)}{MASK}", value)
 
@@ -45,6 +61,12 @@ class Redactor:
                 for key, item in value.items()
             }
         if isinstance(value, (list, tuple)):
+            if (
+                len(value) == 2
+                and isinstance(value[0], str)
+                and SENSITIVE.search(re.sub(r"[^a-z0-9]", "", value[0].lower()))
+            ):
+                return [self.text(value[0]), MASK]
             return [self.clean(item) for item in value]
         if isinstance(value, str):
             return self.text(value)
@@ -53,7 +75,7 @@ class Redactor:
         return self.text(str(value))
 
     def json(self, value: object) -> str:
-        return json.dumps(self.clean(value), ensure_ascii=False)
+        return self._replace_known(json.dumps(self.clean(value), ensure_ascii=False))
 
 
 class RedactingFormatter(logging.Formatter):

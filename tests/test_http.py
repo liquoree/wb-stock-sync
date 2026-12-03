@@ -54,3 +54,13 @@ def test_redirect_is_not_followed_and_proxy_env_is_ignored(monkeypatch: pytest.M
 
     asyncio.run(run())
     assert len(calls) == 1
+
+
+def test_non_mock_transport_is_rejected_before_use() -> None:
+    class InertTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            pytest.fail("Запрещённый transport не должен вызываться")
+
+    settings = Settings(dry_run=False, token="fixture-only", warehouse_id=7)
+    with pytest.raises(NetworkDisabledError, match="MockTransport"):
+        create_client(settings, transport=InertTransport())  # type: ignore[arg-type]
