@@ -97,3 +97,19 @@ def test_known_json_shaped_secret_cannot_bypass_redaction(secret: str) -> None:
     assert redactor.text(secret) == MASK
     assert secret not in redactor.json(json.loads(secret))
     assert secret not in redactor.text("response=" + secret)
+
+
+@pytest.mark.parametrize(
+    "secret,value",
+    [
+        ("12345", 12345),
+        ("234", 12345),
+        ("false", False),
+        ("null", None),
+        ('["fixture"]', ["fixture"]),
+    ],
+)
+def test_json_redaction_preserves_valid_serialization(secret: str, value: object) -> None:
+    output = Redactor(secret).json({"value": value, "status": "safe"})
+    report = json.loads(output)
+    assert report["status"] == "safe" and secret not in output

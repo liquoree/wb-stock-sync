@@ -26,6 +26,7 @@ _REASONS = {
     "invalid_csv": "Невозможно надёжно разобрать структуру CSV",
     "no_candidates": "Нет допустимых кандидатов",
     "empty_barcode": "Баркод не заполнен",
+    "invalid_barcode": "Баркод содержит недопустимый NUL",
     "invalid_columns": "В строке должно быть ровно два поля",
     "invalid_quantity": "Остаток должен состоять из цифр и быть целым неотрицательным",
     "quantity_resource_limit": "Количество превышает безопасный предел преобразования Python",
@@ -127,10 +128,20 @@ def main(
                     "status": "blocked",
                     "reason_code": exc.code,
                     "reason": _REASONS.get(exc.code, "Не удалось безопасно обработать файл"),
+                    "dry_run": True,
+                    "synchronization_implemented": False,
+                    "source_sha256": None,
+                    "rows_read": None,
+                    "unique_barcodes": None,
+                    "valid_candidates": 0,
+                    "skipped_rows": None,
+                    "duplicate_rows_collapsed": None,
+                    "mapped_operations": 0,
                     "network_enabled": False,
                     "sent_operations": 0,
                     "confirmed_operations": 0,
                     "candidates": [],
+                    "issues": [],
                 }
             )
             + "\n"

@@ -41,6 +41,7 @@ def test_trim_preserves_raw_and_identical_duplicates_are_not_summed() -> None:
     report = parse(" 001 ; 05 \n001;5\n")
     (candidate,) = report.candidates
     assert (candidate.barcode, candidate.quantity, candidate.line_numbers) == ("001", 5, (2, 3))
+    assert (candidate.raw_barcode, candidate.raw_quantity) == (" 001 ", " 05 ")
     assert report.skipped_rows == 0 and report.duplicate_rows_collapsed == 1
     assert report.issues[0].reason_code == "identical_duplicate"
     bad = parse(" 002 ; -1 \n").issues[0]
@@ -73,6 +74,11 @@ def test_column_errors_and_blank_rows_are_local() -> None:
         "empty_barcode",
         "invalid_quantity",
     }
+    assert next(issue for issue in report.issues if issue.line_number == 3).raw_fields == (
+        "extra",
+        "2",
+        "third",
+    )
 
 
 def test_multiline_field_preserves_physical_start_line() -> None:
@@ -113,3 +119,15 @@ def test_resource_limits_and_very_long_quantity_do_not_crash_other_rows() -> Non
     assert [candidate.barcode for candidate in report.candidates] == ["normal"]
     assert report.issues[0].reason_code == "quantity_resource_limit"
     assert parse("zeros;" + "0" * 5000 + "1\n").candidates[0].quantity == 1
+
+
+def test_exact_row_limit_is_accepted() -> None:
+    report = parse("001;0\n" * MAX_CSV_ROWS)
+    assert report.rows_read == MAX_CSV_ROWS and len(report.candidates) == 1
+    assert report.duplicate_rows_collapsed == MAX_CSV_ROWS - 1
+
+
+def test_nul_in_one_row_does_not_discard_other_rows() -> None:
+    report = parse("bad;\0\ninvalid\0barcode;1\ngood;0\n")
+    assert [candidate.barcode for candidate in report.candidates] == ["good"]
+    assert report.skipped_rows == 2

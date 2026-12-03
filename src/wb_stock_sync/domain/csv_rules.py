@@ -27,6 +27,7 @@ class RowIssue:
     raw_quantity: str
     reason_code: str
     severity: Literal["error", "warning"] = "error"
+    raw_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,8 @@ class Candidate:
     barcode: str
     quantity: int
     line_numbers: tuple[int, ...]
+    raw_barcode: str
+    raw_quantity: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,9 +56,12 @@ class _Row:
     raw_quantity: str
     quantity: int | None
     errors: tuple[str, ...]
+    raw_fields: tuple[str, ...]
 
     def issue(self, reason: str, severity: Literal["error", "warning"] = "error") -> RowIssue:
-        return RowIssue(self.line, self.raw_barcode, self.raw_quantity, reason, severity)
+        return RowIssue(
+            self.line, self.raw_barcode, self.raw_quantity, reason, severity, self.raw_fields
+        )
 
 
 def parse_csv(data: bytes, *, encoding: str = "utf-8-sig") -> CsvReport:
@@ -67,8 +73,6 @@ def parse_csv(data: bytes, *, encoding: str = "utf-8-sig") -> CsvReport:
         text = data.decode("utf-8-sig")
     except UnicodeError:
         raise InputError("invalid_encoding") from None
-    if "\0" in text:
-        raise InputError("invalid_csv")
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=";", strict=True)
     groups: dict[str, list[_Row]] = {}
     issues: list[RowIssue] = []
@@ -92,6 +96,8 @@ def parse_csv(data: bytes, *, encoding: str = "utf-8-sig") -> CsvReport:
                 errors.append("invalid_columns")
             if not barcode.strip():
                 errors.append("empty_barcode")
+            elif "\0" in barcode:
+                errors.append("invalid_barcode")
             quantity: int | None = None
             normalized = raw_quantity.strip()
             if not re.fullmatch(r"[0-9]+", normalized):
@@ -102,7 +108,7 @@ def parse_csv(data: bytes, *, encoding: str = "utf-8-sig") -> CsvReport:
                 except ValueError:
                     # Лимит decimal-конверсии Python: ошибка одной строки, не всего файла.
                     errors.append("quantity_resource_limit")
-            row = _Row(line, barcode, raw_quantity, quantity, tuple(errors))
+            row = _Row(line, barcode, raw_quantity, quantity, tuple(errors), tuple(fields))
             for error in errors:
                 issues.append(row.issue(error))
                 skipped.add(line)
@@ -130,7 +136,15 @@ def parse_csv(data: bytes, *, encoding: str = "utf-8-sig") -> CsvReport:
             continue
         first = valid[0]
         assert first.quantity is not None
-        candidates.append(Candidate(barcode, first.quantity, tuple(row.line for row in valid)))
+        candidates.append(
+            Candidate(
+                barcode,
+                first.quantity,
+                tuple(row.line for row in valid),
+                first.raw_barcode,
+                first.raw_quantity,
+            )
+        )
         for duplicate in valid[1:]:
             issues.append(duplicate.issue("identical_duplicate", "warning"))
             collapsed += 1

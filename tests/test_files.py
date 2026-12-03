@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from wb_stock_sync.adapters.files import assert_snapshot_current, read_snapshot
-from wb_stock_sync.domain.csv_rules import MAX_CSV_BYTES, InputError
+from wb_stock_sync.domain.csv_rules import MAX_CSV_BYTES, InputError, parse_csv
 
 
 def source(tmp_path: Path, *, mtime: float = 10_000) -> Path:
@@ -137,3 +137,39 @@ def test_staleness_after_read_and_missing_source_before_write(tmp_path: Path) ->
     path.unlink()
     with pytest.raises(InputError, match="missing_file"):
         assert_snapshot_current(snapshot, now=lambda: 10_000)
+
+
+def test_exact_byte_limit_is_accepted_by_reader_and_parser(tmp_path: Path) -> None:
+    header = "баркод;остаток\n".encode()
+    data = header + b"x" * (MAX_CSV_BYTES - len(header) - 3) + b";0\n"
+    assert len(data) == MAX_CSV_BYTES
+    path = tmp_path / "stocks.csv"
+    path.write_bytes(data)
+    snapshot = read_snapshot(path, sleep=lambda _: None)
+    assert len(snapshot.data) == MAX_CSV_BYTES and len(parse_csv(snapshot.data).candidates) == 1
+
+
+def test_atomic_replace_after_descriptor_read_is_detected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = source(tmp_path)
+    replacement = tmp_path / "next.csv"
+    replacement.write_bytes(path.read_bytes())
+    os.utime(replacement, (10_000, 10_000))
+    original = Path.stat
+    calls = 0
+
+    def replace_before_final_path_stat(file: Path, *args, **kwargs):
+        nonlocal calls
+        if file == path:
+            calls += 1
+            if calls == 3:
+                # fstat уже проверил старый дескриптор; публикация происходит перед stat(path).
+                # На Windows дождались закрытия handle, который запрещает удаление открытого файла.
+                replacement.replace(path)
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", replace_before_final_path_stat)
+    with pytest.raises(InputError, match="unstable_file"):
+        read_snapshot(path, now=lambda: 10_000, sleep=lambda _: None)
