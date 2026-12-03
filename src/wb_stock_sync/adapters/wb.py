@@ -1,0 +1,362 @@
+"""Strict, allowlisted Wildberries API contract over configured hosts."""
+
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from wb_stock_sync.adapters.http import create_client
+from wb_stock_sync.domain.csv_rules import Candidate
+from wb_stock_sync.domain.mapping import (
+    MAX_CHRT_ID,
+    MappingReport,
+    StockOperation,
+    build_barcode_index,
+    map_candidates,
+)
+from wb_stock_sync.settings import Settings
+
+CATALOG_PAGE_SIZE = 100
+MAX_CATALOG_PAGES = 10_000
+MAX_WAREHOUSE_ID = 2**63 - 1
+
+
+class WBApiError(RuntimeError):
+    """Safe API failure containing no request, response, header, or body data."""
+
+    def __init__(self, operation: str, reason_code: str, status_code: int | None = None) -> None:
+        self.operation = operation
+        self.reason_code = reason_code
+        self.status_code = status_code
+        suffix = f" HTTP {status_code}" if status_code is not None else ""
+        super().__init__(f"WB API {operation}: {reason_code}{suffix}")
+
+
+@dataclass(frozen=True, slots=True)
+class Warehouse:
+    id: int
+    name: str
+    office_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryStock:
+    chrt_id: int
+    amount: int
+
+
+class WBApi:
+    """Allowlisted client. Live sockets require an explicit local opt-in."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.MockTransport | None = None,
+        allow_network: bool = False,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.settings = settings
+        self._clock = monotonic
+        self._content = create_client(
+            settings,
+            base_url=settings.content_url,
+            transport=transport,
+            allow_network=allow_network,
+        )
+        self._marketplace = create_client(
+            settings,
+            base_url=settings.marketplace_url,
+            transport=transport,
+            allow_network=allow_network,
+        )
+        self._catalog_cache: tuple[float, Mapping[str, frozenset[int]]] | None = None
+        self._verified_warehouse_id: int | None = None
+
+    async def __aenter__(self) -> "WBApi":
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        await self._content.aclose()
+        await self._marketplace.aclose()
+
+    async def verify_warehouse(self) -> Warehouse:
+        self._verified_warehouse_id = None
+        warehouse_id = self.settings.warehouse_id
+        if warehouse_id is None:
+            raise WBApiError("warehouses", "warehouse_id_required")
+        payload = await self._request("marketplace", "GET", "/api/v3/warehouses")
+        if not isinstance(payload, list):
+            raise WBApiError("warehouses", "invalid_response_schema")
+        warehouses: list[Warehouse] = []
+        seen: set[int] = set()
+        for item in payload:
+            if not isinstance(item, dict):
+                raise WBApiError("warehouses", "invalid_response_schema")
+            item_id = item.get("id")
+            name = item.get("name")
+            office_id = item.get("officeId")
+            if (
+                type(item_id) is not int
+                or not 1 <= item_id <= MAX_WAREHOUSE_ID
+                or not isinstance(name, str)
+                or not name.strip()
+                or type(office_id) is not int
+                or office_id <= 0
+                or item_id in seen
+            ):
+                raise WBApiError("warehouses", "invalid_response_schema")
+            seen.add(item_id)
+            warehouses.append(Warehouse(item_id, name, office_id))
+        matches = [item for item in warehouses if item.id == warehouse_id]
+        if len(matches) != 1:
+            self._verified_warehouse_id = None
+            raise WBApiError("warehouses", "configured_warehouse_not_found")
+        self._verified_warehouse_id = warehouse_id
+        return matches[0]
+
+    async def resolve_candidates(self, candidates: Sequence[Candidate]) -> MappingReport:
+        if not candidates:
+            return map_candidates((), {})
+        catalog = self._cached_catalog()
+        had_fresh_cache = catalog is not None
+        if catalog is None:
+            catalog = await self._load_catalog()
+        report = map_candidates(candidates, catalog)
+        if had_fresh_cache and any(
+            issue.reason_code == "unknown_barcode" for issue in report.issues
+        ):
+            # A complete, still-fresh cache miss gets one full refresh for this resolve.
+            catalog = await self._load_catalog(force=True)
+            report = map_candidates(candidates, catalog)
+        return report
+
+    async def update_stocks(self, operations: Sequence[StockOperation]) -> None:
+        warehouse_id = self._require_verified_warehouse_id("update_stocks")
+        self._validate_batch(operations, "update_stocks")
+        seen: set[int] = set()
+        stocks: list[dict[str, int]] = []
+        for operation in operations:
+            if (
+                type(operation.chrt_id) is not int
+                or not 1 <= operation.chrt_id <= MAX_CHRT_ID
+                or type(operation.quantity) is not int
+                or operation.quantity < 0
+                or operation.chrt_id in seen
+            ):
+                raise WBApiError("update_stocks", "invalid_payload")
+            seen.add(operation.chrt_id)
+            stocks.append({"chrtId": operation.chrt_id, "amount": operation.quantity})
+        await self._request(
+            "marketplace",
+            "PUT",
+            f"/api/v3/stocks/{warehouse_id}",
+            json={"stocks": stocks},
+            expected_status=204,
+        )
+
+    async def read_stocks(self, chrt_ids: Sequence[int]) -> tuple[InventoryStock, ...]:
+        warehouse_id = self._require_verified_warehouse_id("read_stocks")
+        self._validate_batch(chrt_ids, "read_stocks")
+        if any(type(chrt_id) is not int or not 1 <= chrt_id <= MAX_CHRT_ID for chrt_id in chrt_ids):
+            raise WBApiError("read_stocks", "invalid_payload")
+        if len(set(chrt_ids)) != len(chrt_ids):
+            raise WBApiError("read_stocks", "duplicate_chrt_id")
+        payload = await self._request(
+            "marketplace",
+            "POST",
+            f"/api/v3/stocks/{warehouse_id}",
+            json={"chrtIds": list(chrt_ids)},
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("stocks"), list):
+            raise WBApiError("read_stocks", "invalid_response_schema")
+        result: list[InventoryStock] = []
+        requested = set(chrt_ids)
+        returned: set[int] = set()
+        for item in payload["stocks"]:
+            if (
+                not isinstance(item, dict)
+                or type(item.get("chrtId")) is not int
+                or not 1 <= item["chrtId"] <= MAX_CHRT_ID
+                or type(item.get("amount")) is not int
+                or item["amount"] < 0
+            ):
+                raise WBApiError("read_stocks", "invalid_response_schema")
+            if item["chrtId"] not in requested or item["chrtId"] in returned:
+                raise WBApiError("read_stocks", "invalid_response_schema")
+            returned.add(item["chrtId"])
+            result.append(InventoryStock(item["chrtId"], item["amount"]))
+        return tuple(result)
+
+    def _require_warehouse_id(self) -> int:
+        if self.settings.warehouse_id is None:
+            raise WBApiError("stocks", "warehouse_id_required")
+        return self.settings.warehouse_id
+
+    def _require_verified_warehouse_id(self, operation: str) -> int:
+        warehouse_id = self._require_warehouse_id()
+        if self._verified_warehouse_id != warehouse_id:
+            raise WBApiError(operation, "warehouse_not_verified")
+        return warehouse_id
+
+    def _validate_batch(self, items: Sequence[object], operation: str) -> None:
+        if not 1 <= len(items) <= min(self.settings.batch_size, 1000):
+            raise WBApiError(operation, "invalid_batch_size")
+
+    def _cached_catalog(self) -> Mapping[str, frozenset[int]] | None:
+        cached = self._catalog_cache
+        if cached is None:
+            return None
+        loaded_at, index = cached
+        if self._clock() - loaded_at >= self.settings.mapping_ttl:
+            self._catalog_cache = None
+            return None
+        return index
+
+    async def _load_catalog(self, *, force: bool = False) -> Mapping[str, frozenset[int]]:
+        if not force:
+            cached = self._cached_catalog()
+            if cached is not None:
+                return cached
+        cards: list[object] = []
+        cursor: dict[str, object] = {"limit": CATALOG_PAGE_SIZE}
+        requested_cursors: set[tuple[str, int]] = set()
+        returned_cursors: set[tuple[str, int]] = set()
+
+        for _ in range(MAX_CATALOG_PAGES):
+            body = {
+                "settings": {
+                    "sort": {"ascending": True},
+                    "cursor": cursor,
+                    "filter": {"withPhoto": -1},
+                }
+            }
+            payload = await self._request(
+                "content", "POST", "/content/v2/get/cards/list", json=body
+            )
+            if not isinstance(payload, dict):
+                raise WBApiError("cards_list", "invalid_response_schema")
+            page_cards = payload.get("cards")
+            page_cursor = payload.get("cursor")
+            if (
+                not isinstance(page_cards, list)
+                or not isinstance(page_cursor, dict)
+                or type(page_cursor.get("total")) is not int
+                or not 0 <= page_cursor["total"] <= CATALOG_PAGE_SIZE
+                or page_cursor["total"] != len(page_cards)
+            ):
+                raise WBApiError("cards_list", "invalid_response_schema")
+            cards.extend(page_cards)
+            total = page_cursor["total"]
+            if total < CATALOG_PAGE_SIZE:
+                break
+            updated_at = page_cursor.get("updatedAt")
+            nm_id = page_cursor.get("nmID")
+            if (
+                not isinstance(updated_at, str)
+                or not updated_at
+                or type(nm_id) is not int
+                or nm_id <= 0
+            ):
+                raise WBApiError("cards_list", "invalid_cursor")
+            response_cursor = (updated_at, nm_id)
+            request_updated_at = cursor.get("updatedAt")
+            request_nm_id = cursor.get("nmID")
+            request_cursor = (
+                (request_updated_at, request_nm_id)
+                if isinstance(request_updated_at, str) and type(request_nm_id) is int
+                else None
+            )
+            if (
+                response_cursor in returned_cursors
+                or response_cursor in requested_cursors
+                or response_cursor == request_cursor
+            ):
+                raise WBApiError("cards_list", "cursor_cycle")
+            if request_cursor is not None:
+                requested_cursors.add(request_cursor)
+            returned_cursors.add(response_cursor)
+            cursor = {"updatedAt": updated_at, "nmID": nm_id, "limit": CATALOG_PAGE_SIZE}
+        else:
+            raise WBApiError("cards_list", "page_limit_exceeded")
+
+        try:
+            index = build_barcode_index(cards)
+        except ValueError:
+            raise WBApiError("cards_list", "invalid_response_schema") from None
+        self._catalog_cache = (self._clock(), index)
+        return index
+
+    async def _request(
+        self,
+        api: str,
+        method: str,
+        path: str,
+        *,
+        json: object | None = None,
+        expected_status: int = 200,
+    ) -> Any:
+        self._assert_allowlisted(api, method, path, json)
+        client = self._content if api == "content" else self._marketplace
+        operation = "cards_list" if api == "content" else "marketplace"
+        try:
+            response = await client.request(method, path, json=json)
+        except httpx.RequestError:
+            raise WBApiError(operation, "request_failed") from None
+        if response.status_code != expected_status:
+            raise WBApiError(operation, "http_error", response.status_code)
+        if expected_status == 204:
+            return None
+        try:
+            return response.json()
+        except (ValueError, UnicodeDecodeError):
+            raise WBApiError(operation, "invalid_json") from None
+
+    def _assert_allowlisted(self, api: str, method: str, path: str, payload: object | None) -> None:
+        warehouse_id = self.settings.warehouse_id
+        allowed = (
+            (api, method, path) == ("marketplace", "GET", "/api/v3/warehouses")
+            or (api, method, path) == ("content", "POST", "/content/v2/get/cards/list")
+            or (
+                warehouse_id is not None
+                and api == "marketplace"
+                and method == "PUT"
+                and path == f"/api/v3/stocks/{warehouse_id}"
+                and isinstance(payload, dict)
+                and set(payload) == {"stocks"}
+                and isinstance(payload["stocks"], list)
+                and 1 <= len(payload["stocks"]) <= 1000
+                and all(
+                    isinstance(item, dict)
+                    and set(item) == {"chrtId", "amount"}
+                    and type(item["chrtId"]) is int
+                    and 1 <= item["chrtId"] <= MAX_CHRT_ID
+                    and type(item["amount"]) is int
+                    and item["amount"] >= 0
+                    for item in payload["stocks"]
+                )
+                and len({item["chrtId"] for item in payload["stocks"]}) == len(payload["stocks"])
+            )
+            or (
+                warehouse_id is not None
+                and api == "marketplace"
+                and method == "POST"
+                and path == f"/api/v3/stocks/{warehouse_id}"
+                and isinstance(payload, dict)
+                and set(payload) == {"chrtIds"}
+                and isinstance(payload["chrtIds"], list)
+                and 1 <= len(payload["chrtIds"]) <= 1000
+                and all(
+                    type(chrt_id) is int and 1 <= chrt_id <= MAX_CHRT_ID
+                    for chrt_id in payload["chrtIds"]
+                )
+                and len(set(payload["chrtIds"])) == len(payload["chrtIds"])
+            )
+        )
+        if not allowed:
+            raise WBApiError("request", "method_not_allowlisted")
