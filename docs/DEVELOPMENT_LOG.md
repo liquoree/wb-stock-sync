@@ -85,9 +85,10 @@
 
 - Добавлены per-client async rate limiter-ы для всех Marketplace/Content вызовов, общая пауза после 429, `Retry-After` seconds/HTTP-date, bounded retries/deadline и delivery workers до настроенного предела. Перед каждым PUT проверяется неизменность и свежесть снимка; readback решает результат по каждому `chrtId`, а потерянный ответ сначала сверяется чтением.
 - README обновлён: Story 2.1 отмечена как объединённая в main, Story 2.2 описана как библиотечная доставка; CLI, scheduler, history и UI не заявлены готовыми. Одобренная пользователем правка `CODEX_START_PROMPT.md` вошла в коммит Story 2.2.
-- Автоматические проверки: `uv run --locked --offline pytest` — **256 passed**; Ruff check/format check passed; strict mypy passed (15 source files). Все API-вызовы в тестах через fake transport; учебные API не вызывались.
-- Ручная приёмка: не требуется для этой Story. Самопроверка реализации и diff выполнена; критических незакрытых дефектов не выявлено. Независимый reviewer ещё не запускался — требуется отдельное разрешение пользователя на нового субагента. Реальных preflight/write не выполнялось.
-- Следующий шаг: получить отдельное разрешение пользователя на одного независимого reviewer для Story 2.2, разобрать findings и обновить статус; push не выполнять.
+- Независимое ревью: Blind Hunter, Edge Case Hunter, Verification Gap Reviewer и Acceptance Auditor. Шесть подтверждённых находок исправлены и протестированы; шесть замечаний отклонены с обоснованием в BMAD spec. Стартовый дифф был 12 файлов, 1423 добавления/45 удалений.
+- Автоматические проверки после исправлений: `uv --cache-dir "$env:TEMP/wb-stock-sync-uv-cache" run --locked --offline pytest` — **262 passed**; Ruff check/format check passed; strict mypy passed (15 source files). Все API-вызовы в тестах через fake transport; учебные API не вызывались.
+- Ручная приёмка: не требуется для этой Story. Реальных preflight/write не выполнялось.
+- Следующий шаг: пользователь выполняет push ветки после проверки локальных коммитов; затем ждать явного указания перед началом Story 2.3. Агент push не выполняет.
 
 ## Шаблон следующей записи
 

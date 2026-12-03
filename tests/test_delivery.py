@@ -1,6 +1,8 @@
 import asyncio
 import json
 import time
+from datetime import UTC, datetime
+from email.utils import format_datetime
 from pathlib import Path
 
 import httpx
@@ -218,6 +220,28 @@ def test_temporary_warehouse_preflight_error_is_retried_with_shared_limiter(
     assert preflights == 2
 
 
+def test_warehouse_authorization_failure_is_exposed_as_abort_reason(tmp_path: Path) -> None:
+    settings = configured()
+    clock = FakeClock()
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.method)
+        return httpx.Response(403)
+
+    _, snapshot = make_snapshot(tmp_path)
+
+    async def run() -> None:
+        async with make_api(settings, httpx.MockTransport(handler), clock) as api:
+            report = await StockDelivery(api, settings).deliver([operation(15, 2)], snapshot)
+        assert report.state == "blocked"
+        assert report.aborted_reason == "authorization_error"
+        assert report.items[0].reason_code == "authorization_error"
+
+    asyncio.run(run())
+    assert requests == ["GET"]
+
+
 def test_network_timeout_after_apply_is_resolved_by_readback(tmp_path: Path) -> None:
     settings = configured()
     clock = FakeClock()
@@ -372,6 +396,50 @@ def test_429_retry_after_is_honored_and_retry_count_is_bounded(tmp_path: Path) -
     assert put_times == [1, 7]
 
 
+def test_delivery_retry_after_http_date_is_honored_before_readback_and_retry(
+    tmp_path: Path,
+) -> None:
+    settings = configured()
+    clock = FakeClock()
+    calls: list[tuple[str, float]] = []
+    put_count = 0
+    stored: dict[int, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal put_count
+        calls.append((request.method, clock.monotonic()))
+        if request.url.path == "/api/v3/warehouses":
+            return httpx.Response(200, json=[{"id": 7, "name": "FBS", "officeId": 15}])
+        if request.method == "PUT":
+            put_count += 1
+            if put_count == 1:
+                retry_time = datetime.fromtimestamp(clock.wall() + 5, UTC)
+                return httpx.Response(429, headers={"Retry-After": format_datetime(retry_time)})
+            for item in json.loads(request.content)["stocks"]:
+                stored[item["chrtId"]] = item["amount"]
+            return httpx.Response(204)
+        ids = json.loads(request.content)["chrtIds"]
+        return httpx.Response(
+            200,
+            json={
+                "stocks": [{"chrtId": key, "amount": stored[key]} for key in ids if key in stored]
+            },
+        )
+
+    path, snapshot = make_snapshot(tmp_path)
+    clock.wall_value = float(int(path.stat().st_mtime))
+
+    async def run() -> None:
+        async with make_api(settings, httpx.MockTransport(handler), clock) as api:
+            report = await StockDelivery(api, settings).deliver([operation(25, 6)], snapshot)
+        assert report.state == "completed"
+        assert report.items[0].attempts == 2
+
+    asyncio.run(run())
+    assert [at for method, at in calls if method == "PUT"] == [1, 7]
+    assert [at for method, at in calls if method == "POST"] == [6, 8]
+
+
 def test_transient_failures_stop_after_max_attempts(tmp_path: Path) -> None:
     settings = configured()
     clock = FakeClock()
@@ -411,6 +479,8 @@ def test_delivery_workers_never_exceed_configured_concurrency(tmp_path: Path) ->
             self.stored: dict[int, int] = {}
             self.active = 0
             self.max_active = 0
+            self.release_workers = asyncio.Event()
+            self.max_workers_started = asyncio.Event()
 
         async def verify_warehouse(self, *, deadline: float | None = None) -> None:
             return None
@@ -421,12 +491,17 @@ def test_delivery_workers_never_exceed_configured_concurrency(tmp_path: Path) ->
             *,
             deadline: float | None = None,
             before_send: object = None,
+            on_send: object = None,
         ) -> None:
             assert callable(before_send)
+            assert callable(on_send)
             before_send()
+            on_send()
             self.active += 1
             self.max_active = max(self.max_active, self.active)
-            await asyncio.sleep(0.001)
+            if self.active == settings.max_concurrency:
+                self.max_workers_started.set()
+            await self.release_workers.wait()
             for item in operations:
                 self.stored[item.chrt_id] = item.quantity
             self.active -= 1
@@ -434,14 +509,19 @@ def test_delivery_workers_never_exceed_configured_concurrency(tmp_path: Path) ->
         async def read_stocks(
             self, chrt_ids: list[int], *, deadline: float | None = None
         ) -> tuple[InventoryStock, ...]:
-            await asyncio.sleep(0.001)
             return tuple(InventoryStock(key, self.stored[key]) for key in chrt_ids)
 
     async def run() -> None:
         api = ConcurrentFakeApi()
-        report = await StockDelivery(api, settings).deliver(
-            [operation(index, index) for index in range(60, 72)], snapshot
+        delivery = asyncio.create_task(
+            StockDelivery(api, settings).deliver(
+                [operation(index, index) for index in range(60, 72)], snapshot
+            )
         )
+        await api.max_workers_started.wait()
+        assert api.max_active == settings.max_concurrency
+        api.release_workers.set()
+        report = await delivery
         assert report.state == "completed"
         assert api.max_active == settings.max_concurrency
 
@@ -513,6 +593,42 @@ def test_permanent_error_is_not_retried_and_authorization_stops_queued_writes(
 
     asyncio.run(run())
     assert len(put_ids) == 2
+
+
+def test_authorization_failure_readback_confirms_partial_put_and_stops_next_batch(
+    tmp_path: Path,
+) -> None:
+    settings = configured(batch_size=1, max_concurrency=1)
+    clock = FakeClock()
+    put_ids: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v3/warehouses":
+            return httpx.Response(200, json=[{"id": 7, "name": "FBS", "officeId": 15}])
+        if request.method == "PUT":
+            chrt_id = json.loads(request.content)["stocks"][0]["chrtId"]
+            put_ids.append(chrt_id)
+            return httpx.Response(403)
+        ids = json.loads(request.content)["chrtIds"]
+        return httpx.Response(
+            200,
+            json={"stocks": [{"chrtId": key, "amount": 1} for key in ids if key == 41]},
+        )
+
+    _, snapshot = make_snapshot(tmp_path)
+
+    async def run() -> None:
+        async with make_api(settings, httpx.MockTransport(handler), clock) as api:
+            report = await StockDelivery(api, settings).deliver(
+                [operation(41, 1), operation(42, 2)], snapshot
+            )
+        assert report.state == "partial"
+        assert report.aborted_reason == "authorization_error"
+        assert report.items[0].state == "confirmed"
+        assert report.items[1].state == "skipped"
+
+    asyncio.run(run())
+    assert put_ids == [41]
 
 
 def test_delivery_deadline_prevents_a_late_write(tmp_path: Path) -> None:

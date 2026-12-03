@@ -93,12 +93,13 @@ class StockDelivery:
                 default_reason=error.code,
             )
         except WBApiError as error:
+            reason = "authorization_error" if error.status_code in (401, 403) else error.reason_code
             return self._report(
                 operations,
                 {},
                 state_override="blocked",
                 default_state="skipped",
-                default_reason=error.reason_code,
+                default_reason=reason,
             )
 
         batches = self._batches(operations)
@@ -169,6 +170,11 @@ class StockDelivery:
                 assert_snapshot_current(
                     snapshot, stale_after=self.settings.stale_after, now=self._wall_clock
                 )
+
+            def on_send(
+                active: tuple[StockOperation, ...] = active_pending,
+                sent: set[int] = sent_ids,
+            ) -> None:
                 sent.update(item.chrt_id for item in active)
                 for item in active:
                     attempts[item.chrt_id] += 1
@@ -176,7 +182,10 @@ class StockDelivery:
             put_error: WBApiError | None = None
             try:
                 await self.api.update_stocks(
-                    active_pending, deadline=deadline, before_send=before_send
+                    active_pending,
+                    deadline=deadline,
+                    before_send=before_send,
+                    on_send=on_send,
                 )
             except InputError as error:
                 resolved.update(
@@ -195,16 +204,7 @@ class StockDelivery:
                 if error.status_code in (401, 403):
                     stop_writes.set()
                     stop_reason[0] = "authorization_error"
-                    resolved.update(
-                        self._results_for(
-                            pending,
-                            attempts,
-                            state="unknown",
-                            reason="authorization_error",
-                        )
-                    )
-                    break
-                if not self._retryable(error):
+                elif not self._retryable(error):
                     if not sent_ids:
                         resolved.update(
                             self._results_for(

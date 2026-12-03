@@ -193,6 +193,7 @@ class WBApi:
         *,
         deadline: float | None = None,
         before_send: Callable[[], None] | None = None,
+        on_send: Callable[[], None] | None = None,
     ) -> None:
         warehouse_id = self._require_verified_warehouse_id("update_stocks")
         self._validate_batch(operations, "update_stocks")
@@ -217,6 +218,7 @@ class WBApi:
             expected_status=204,
             deadline=deadline,
             before_send=before_send,
+            on_send=on_send,
         )
 
     async def read_stocks(
@@ -364,6 +366,7 @@ class WBApi:
         expected_status: int = 200,
         deadline: float | None = None,
         before_send: Callable[[], None] | None = None,
+        on_send: Callable[[], None] | None = None,
     ) -> Any:
         self._assert_allowlisted(api, method, path, json)
         client = self._content if api == "content" else self._marketplace
@@ -387,6 +390,8 @@ class WBApi:
                 connect=min(self.settings.connect_timeout, remaining),
                 pool=min(self.settings.pool_timeout, remaining),
             )
+        if on_send is not None:
+            on_send()
         try:
             if request_timeout is None:
                 response = await client.request(method, path, json=json)

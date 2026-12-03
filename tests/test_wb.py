@@ -353,6 +353,102 @@ def test_marketplace_429_pause_is_shared_and_respects_retry_after() -> None:
     assert calls == [0, 5]
 
 
+def test_marketplace_429_pauses_a_concurrent_request_already_waiting() -> None:
+    clock = FakeClock()
+    starts: list[float] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_waiting = asyncio.Event()
+    release_second = asyncio.Event()
+    hold_next_sleep = True
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        starts.append(clock.monotonic())
+        if len(starts) == 1:
+            first_started.set()
+            await release_first.wait()
+            return httpx.Response(429, headers={"Retry-After": "5"})
+        return httpx.Response(200, json=[{"id": 7, "name": "FBS", "officeId": 15}])
+
+    async def controlled_sleep(seconds: float) -> None:
+        nonlocal hold_next_sleep
+        if hold_next_sleep:
+            hold_next_sleep = False
+            second_waiting.set()
+            await release_second.wait()
+        clock.monotonic_value += seconds
+        clock.wall_value += seconds
+        await asyncio.sleep(0)
+
+    async def run() -> None:
+        async with WBApi(
+            settings(),
+            transport=httpx.MockTransport(handler),
+            monotonic=clock.monotonic,
+            wall_clock=clock.wall,
+            sleep=controlled_sleep,
+        ) as api:
+            first = asyncio.create_task(api.verify_warehouse())
+            await first_started.wait()
+            second = asyncio.create_task(api.verify_warehouse())
+            await second_waiting.wait()
+            release_first.set()
+            first_result = await asyncio.gather(first, return_exceptions=True)
+            assert isinstance(first_result[0], WBApiError)
+            release_second.set()
+            await second
+
+    asyncio.run(run())
+    assert starts == [0, 5]
+
+
+def test_concurrent_marketplace_requests_share_start_interval() -> None:
+    clock = FakeClock()
+    starts: list[float] = []
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        starts.append(clock.monotonic())
+        return httpx.Response(200, json=[{"id": 7, "name": "FBS", "officeId": 15}])
+
+    async def run() -> None:
+        async with make_api(settings(), transport=httpx.MockTransport(handler), clock=clock) as api:
+            await asyncio.gather(*(api.verify_warehouse() for _ in range(3)))
+
+    asyncio.run(run())
+    assert starts == [0, 1, 2]
+
+
+def test_deadline_after_pre_send_guard_does_not_count_or_send_put() -> None:
+    clock = FakeClock()
+    put_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            put_requests.append(request)
+            return httpx.Response(204)
+        return httpx.Response(200, json=[{"id": 7, "name": "FBS", "officeId": 15}])
+
+    async def run() -> None:
+        async with make_api(settings(), transport=httpx.MockTransport(handler), clock=clock) as api:
+            await api.verify_warehouse()
+            sent: list[bool] = []
+
+            def guard() -> None:
+                clock.monotonic_value = 10
+
+            with pytest.raises(WBApiError, match="deadline_exceeded"):
+                await api.update_stocks(
+                    [StockOperation(55, 1, ("00123",), (2,))],
+                    deadline=10,
+                    before_send=guard,
+                    on_send=lambda: sent.append(True),
+                )
+            assert sent == []
+
+    asyncio.run(run())
+    assert put_requests == []
+
+
 def test_marketplace_and_content_limiters_are_separate() -> None:
     clock = FakeClock()
     starts: list[tuple[str, float]] = []
