@@ -1,14 +1,50 @@
 import asyncio
+import time
+from datetime import UTC, datetime
+from email.utils import format_datetime
 
 import httpx
 import pytest
 
-from wb_stock_sync.adapters.wb import WBApi, WBApiError
+from wb_stock_sync.adapters.wb import WBApi, WBApiError, parse_retry_after
 from wb_stock_sync.domain.csv_rules import Candidate
 from wb_stock_sync.domain.mapping import StockOperation
 from wb_stock_sync.settings import Settings
 
 TOKEN = "synthetic-only-secret"
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.monotonic_value = 0.0
+        self.wall_value = time.time()
+
+    def monotonic(self) -> float:
+        return self.monotonic_value
+
+    def wall(self) -> float:
+        return self.wall_value
+
+    async def sleep(self, seconds: float) -> None:
+        self.monotonic_value += seconds
+        self.wall_value += seconds
+        await asyncio.sleep(0)
+
+
+def make_api(
+    configured: Settings,
+    *,
+    transport: httpx.MockTransport,
+    clock: FakeClock | None = None,
+) -> WBApi:
+    selected_clock = clock or FakeClock()
+    return WBApi(
+        configured,
+        transport=transport,
+        monotonic=selected_clock.monotonic,
+        wall_clock=selected_clock.wall,
+        sleep=selected_clock.sleep,
+    )
 
 
 def settings(**overrides: object) -> Settings:
@@ -41,7 +77,7 @@ def test_warehouse_and_stock_calls_use_exact_hosts_routes_and_json() -> None:
         return httpx.Response(200, json={"stocks": [{"chrtId": 55, "amount": 0}]})
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             with pytest.raises(WBApiError, match="warehouse_not_verified"):
                 await api.update_stocks([StockOperation(55, 0, ("00123",), (2,))])
             warehouse = await api.verify_warehouse()
@@ -86,7 +122,7 @@ def test_content_catalog_paginates_and_caches_complete_result() -> None:
     candidate = Candidate("last", 4, (2,), "last", "4")
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             report = await api.resolve_candidates([candidate])
             assert [(item.chrt_id, item.quantity) for item in report.operations] == [(101, 4)]
             cached = await api.resolve_candidates([candidate])
@@ -97,7 +133,7 @@ def test_content_catalog_paginates_and_caches_complete_result() -> None:
 
 
 def test_fresh_cache_miss_refreshes_once_and_expired_cache_is_reloaded() -> None:
-    now = [0.0]
+    clock = FakeClock()
     calls = [0]
 
     def handler(_: httpx.Request) -> httpx.Response:
@@ -111,10 +147,10 @@ def test_fresh_cache_miss_refreshes_once_and_expired_cache_is_reloaded() -> None
     fresh = Candidate("new", 3, (2,), "new", "3")
 
     async def run() -> None:
-        async with WBApi(
+        async with make_api(
             settings(mapping_ttl=10),
             transport=httpx.MockTransport(handler),
-            monotonic=lambda: now[0],
+            clock=clock,
         ) as api:
             # First resolve populates an initially empty cache; it fetches once.
             report = await api.resolve_candidates([fresh])
@@ -124,7 +160,7 @@ def test_fresh_cache_miss_refreshes_once_and_expired_cache_is_reloaded() -> None
             report = await api.resolve_candidates([fresh])
             assert [item.chrt_id for item in report.operations] == [2]
             assert calls[0] == 2
-            now[0] = 11
+            clock.monotonic_value = 11
             await api.resolve_candidates([fresh])
             assert calls[0] == 3
 
@@ -143,7 +179,7 @@ def test_invalid_or_incomplete_catalog_never_becomes_cache(payload: dict[str, ob
         return httpx.Response(200, json=payload)
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             with pytest.raises(WBApiError) as error:
                 await api.resolve_candidates([Candidate("00123", 1, (2,), "00123", "1")])
             assert error.value.reason_code == "invalid_response_schema"
@@ -171,7 +207,7 @@ def test_cursor_cycle_and_bad_warehouse_are_blocked() -> None:
         )
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             with pytest.raises(WBApiError, match="invalid_response_schema"):
                 await api.verify_warehouse()
             with pytest.raises(WBApiError, match="cursor_cycle"):
@@ -189,7 +225,7 @@ def test_missing_warehouse_is_blocked() -> None:
         return httpx.Response(200, json=[])
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             with pytest.raises(WBApiError, match="configured_warehouse_not_found"):
                 await api.verify_warehouse()
 
@@ -210,7 +246,7 @@ def test_readback_rejects_duplicate_or_unrequested_ids(stocks: list[dict[str, in
         return httpx.Response(200, json={"stocks": stocks})
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             await api.verify_warehouse()
             with pytest.raises(WBApiError, match="invalid_response_schema"):
                 await api.read_stocks([55])
@@ -226,7 +262,7 @@ def test_internal_allowlist_rejects_invalid_nested_stock_payload() -> None:
         return httpx.Response(204)
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             with pytest.raises(WBApiError, match="method_not_allowlisted"):
                 await api._request(
                     "marketplace", "PUT", "/api/v3/stocks/7", json={"stocks": "invalid"}
@@ -248,7 +284,7 @@ def test_batch_boundaries_and_errors_hide_token() -> None:
         return httpx.Response(500, text=TOKEN)
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             await api.verify_warehouse()
             one_thousand = [StockOperation(n + 1, 0, (str(n),), (n + 2,)) for n in range(1000)]
             await api.update_stocks(one_thousand)
@@ -275,10 +311,72 @@ def test_redirect_is_not_followed() -> None:
         return httpx.Response(302, headers={"Location": "https://example.invalid/"})
 
     async def run() -> None:
-        async with WBApi(settings(), transport=httpx.MockTransport(handler)) as api:
+        async with make_api(settings(), transport=httpx.MockTransport(handler)) as api:
             with pytest.raises(WBApiError) as error:
                 await api.verify_warehouse()
             assert error.value.status_code == 302
 
     asyncio.run(run())
     assert len(calls) == 1
+
+
+def test_retry_after_accepts_seconds_and_http_date_without_forwarding_header() -> None:
+    now = datetime(2030, 1, 1, tzinfo=UTC).timestamp()
+    assert parse_retry_after("2.5", now=now) == 2.5
+    retry_date = format_datetime(datetime(2030, 1, 1, 0, 0, 4, tzinfo=UTC))
+    assert parse_retry_after(retry_date, now=now) == 4
+    assert parse_retry_after("yesterday", now=now) is None
+    assert parse_retry_after("-1", now=now) is None
+    assert parse_retry_after("NaN", now=now) is None
+
+
+def test_marketplace_429_pause_is_shared_and_respects_retry_after() -> None:
+    clock = FakeClock()
+    calls: list[float] = []
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        calls.append(clock.monotonic())
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "5"})
+        return httpx.Response(200, json=[{"id": 7, "name": "FBS", "officeId": 15}])
+
+    async def run() -> None:
+        async with make_api(settings(), transport=httpx.MockTransport(handler), clock=clock) as api:
+            with pytest.raises(WBApiError) as error:
+                await api.verify_warehouse()
+            assert error.value.status_code == 429
+            assert error.value.retry_after_seconds == 5
+            assert "Retry-After" not in str(error.value)
+            await api.verify_warehouse()
+
+    asyncio.run(run())
+    assert calls == [0, 5]
+
+
+def test_marketplace_and_content_limiters_are_separate() -> None:
+    clock = FakeClock()
+    starts: list[tuple[str, float]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        starts.append((request.url.host, clock.monotonic()))
+        if request.url.path == "/api/v3/warehouses":
+            return httpx.Response(200, json=[{"id": 7, "name": "FBS", "officeId": 15}])
+        return httpx.Response(
+            200,
+            json={"cards": [one_card("sku", 55)], "cursor": {"total": 1}},
+        )
+
+    candidate = Candidate("sku", 2, (2,), "sku", "2")
+
+    async def run() -> None:
+        async with make_api(settings(), transport=httpx.MockTransport(handler), clock=clock) as api:
+            await api.verify_warehouse()
+            await api.resolve_candidates([candidate])
+            await api.verify_warehouse()
+
+    asyncio.run(run())
+    assert starts == [
+        ("marketplace-api.essentq.ru", 0),
+        ("content-api.essentq.ru", 0),
+        ("marketplace-api.essentq.ru", 1),
+    ]

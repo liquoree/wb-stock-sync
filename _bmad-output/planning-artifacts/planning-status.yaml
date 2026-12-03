@@ -1,24 +1,24 @@
 date: 2026-12-04
-stage: story-2.1-complete-review-pending-user
+stage: story-2.2-review-pending-user
 bmad_version: 6.12.4
-branch: codex/story-2-1
+branch: codex/story-2-2
 implementation_authorized: true
 training_api_called: false
 architecture_approval: approved-2026-12-03
 plan_approval: approved-2026-12-03
 formal_epics_workflow: existing-plan-adopted-by-user
 sprint_planning: generated-3-epics-7-stories
-independent_review: story-2.1-complete-one-authorized-reviewer-findings-fixed-targeted-review-passed
+independent_review: story-2.1-complete; story-2.2-awaiting-user-authorization
 story_2_1_spec: done
 story_1_1_acceptance: accepted-and-merged-by-user
 manual_ui_acceptance: pending
 real_run: pending-user-only
-next_action: User acceptance of Story 2.1; start Story 2.2 only after a separate user instruction
+next_action: Local commit Story 2.2 and the user-approved CODEX_START_PROMPT.md edit; independent review remains pending user authorization; do not push
 proposed_stories:
   '1.1': done
   '1.2': review
-  '2.1': review
-  '2.2': backlog
+  '2.1': done
+  '2.2': review
   '2.3': backlog
   '3.1': backlog
   '3.2': backlog
