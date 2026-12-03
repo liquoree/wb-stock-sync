@@ -41,7 +41,7 @@ def test_redirect_is_not_followed_and_proxy_env_is_ignored(monkeypatch: pytest.M
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
-        assert "authorization" not in request.headers
+        assert request.headers["authorization"] == "fixture-only"
         return httpx.Response(302, headers={"Location": "https://example.invalid/leak"})
 
     async def run() -> None:
