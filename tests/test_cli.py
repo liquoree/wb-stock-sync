@@ -158,6 +158,149 @@ def test_help_and_mode() -> None:
     assert invoke({}, ["--mode", "unknown"])[0] == 3
 
 
+def test_preflight_dispatch_is_separate_from_sync_history(tmp_path: Path, monkeypatch) -> None:
+    import wb_stock_sync.cli as cli_module
+
+    observed: dict[str, object] = {}
+
+    async def preflight(*args: object, **kwargs: object) -> dict[str, object]:
+        return {"status": "ready"}
+
+    def fake_run(coroutine):
+        observed.update(coroutine.cr_frame.f_locals)
+        coroutine.close()
+        return {"status": "ready"}
+
+    monkeypatch.setattr(cli_module, "run_preflight", preflight)
+    monkeypatch.setattr(cli_module.asyncio, "run", fake_run)
+    code, output, errors = invoke(
+        {
+            "MODE": "once",
+            "DRY_RUN": "true",
+            "WB_TOKEN": "mock-only-token",
+            "WB_WAREHOUSE_ID": "7",
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        },
+        ["--preflight"],
+    )
+
+    assert code == 0 and not errors
+    assert '"status": "ready"' in output
+    call_options = observed["kwargs"]
+    assert isinstance(call_options, dict)
+    assert call_options["allow_network"] is True
+    assert "transport" not in call_options
+    assert not (tmp_path / "data" / "history.sqlite3").exists()
+
+
+def test_preflight_cli_returns_blocked_exit_code(tmp_path: Path, monkeypatch) -> None:
+    import wb_stock_sync.cli as cli_module
+
+    async def preflight(*args: object, **kwargs: object) -> dict[str, object]:
+        return {"status": "blocked", "reason_code": "configured_warehouse_not_found"}
+
+    def fake_run(coroutine):
+        coroutine.close()
+        return {"status": "blocked", "reason_code": "configured_warehouse_not_found"}
+
+    monkeypatch.setattr(cli_module, "run_preflight", preflight)
+    monkeypatch.setattr(cli_module.asyncio, "run", fake_run)
+    code, output, errors = invoke(
+        {
+            "MODE": "once",
+            "DRY_RUN": "true",
+            "WB_TOKEN": "mock-only-token",
+            "WB_WAREHOUSE_ID": "7",
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        },
+        ["--preflight"],
+    )
+
+    assert code == 3 and not errors
+    assert json.loads(output)["reason_code"] == "configured_warehouse_not_found"
+    assert not (tmp_path / "data" / "history.sqlite3").exists()
+
+
+def test_preflight_cli_returns_partial_exit_code(tmp_path: Path, monkeypatch) -> None:
+    import wb_stock_sync.cli as cli_module
+
+    async def preflight(*args: object, **kwargs: object) -> dict[str, object]:
+        return {"status": "partial"}
+
+    def fake_run(coroutine):
+        coroutine.close()
+        return {"status": "partial"}
+
+    monkeypatch.setattr(cli_module, "run_preflight", preflight)
+    monkeypatch.setattr(cli_module.asyncio, "run", fake_run)
+    code, output, errors = invoke(
+        {
+            "MODE": "once",
+            "DRY_RUN": "true",
+            "WB_TOKEN": "mock-only-token",
+            "WB_WAREHOUSE_ID": "7",
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        },
+        ["--preflight"],
+    )
+
+    assert code == 2 and not errors
+    assert json.loads(output)["status"] == "partial"
+    assert not (tmp_path / "data" / "history.sqlite3").exists()
+
+
+def test_preflight_cli_masks_auth_error_and_rejects_token(tmp_path: Path, monkeypatch) -> None:
+    import wb_stock_sync.cli as cli_module
+    from wb_stock_sync.adapters.wb import WBApiError
+
+    async def preflight(*args: object, **kwargs: object) -> dict[str, object]:
+        return {"status": "blocked"}
+
+    def fake_run(coroutine):
+        coroutine.close()
+        raise WBApiError("warehouses", "http_error", 401)
+
+    monkeypatch.setattr(cli_module, "run_preflight", preflight)
+    monkeypatch.setattr(cli_module.asyncio, "run", fake_run)
+    token = "mock-only-token"
+    code, output, errors = invoke(
+        {
+            "MODE": "once",
+            "DRY_RUN": "true",
+            "WB_TOKEN": token,
+            "WB_WAREHOUSE_ID": "7",
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        },
+        ["--preflight"],
+    )
+
+    result = json.loads(output)
+    assert code == 3 and not errors
+    assert result["reason_code"] == "authorization_error"
+    assert result["auth_accepted"] is False and result["read_only"] is True
+    assert token not in output
+
+
+@pytest.mark.parametrize(
+    ("args", "env"),
+    [
+        (["--preflight", "--history"], {}),
+        (["--preflight", "unexpected"], {}),
+        (["--preflight"], {"MODE": "periodic"}),
+    ],
+)
+def test_preflight_rejects_ambiguous_or_periodic_cli_modes(
+    args: list[str], env: dict[str, str]
+) -> None:
+    code, output, errors = invoke(env, args)
+    assert code == 3 and not output
+    assert errors
+
+
 def test_module_and_legacy_entry_point_do_not_read_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

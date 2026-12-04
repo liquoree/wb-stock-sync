@@ -2,7 +2,7 @@
 title: 'Story 3.1 — одна страница мониторинга'
 type: feature
 created: '2026-12-04'
-status: in-review
+status: done
 route: dispatch
 story_id: '3.1'
 base_revision: 822a9d91073d0a43707ef919759ed116c8836990
@@ -74,6 +74,7 @@ context:
 ## Spec Change Log
 
 - 04.12.2026 — пользователь утвердил spec и продолжение реализации; frozen intent сохранён. Все задачи выполнены, независимое ревью начато.
+- 04.12.2026 — пользователь подтвердил ручную визуальную приёмку и сообщил о merge в `main`; Story завершена.
 
 ## Review Triage Log
 
