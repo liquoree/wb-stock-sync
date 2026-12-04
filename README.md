@@ -4,9 +4,10 @@
 учебным API Wildberries.
 
 **Статус проекта:** Stories 1.1, 1.2, 2.1, 2.2 и 2.3 объединены в `main`.
-Story 3.1 реализована и прошла независимое ревью в `codex/story-3-1`; ручная
-визуальная приёмка ожидается. Monitor показывает историю и состояние файла,
+Story 3.1 реализована, прошла независимое ревью и ручную визуальную приёмку;
+пользователь сообщил о merge в `main`. Monitor показывает историю и состояние файла,
 не запускает синхронизацию и доступен только на локальном компьютере.
+Story 3.2 реализована и прошла независимое ревью; добавлены явная read-only проверка API и аудитируемая упаковка проекта. Реальный preflight и финальный проход остаются пользовательскими действиями.
 
 ## О проекте
 
@@ -103,6 +104,58 @@ uv run --locked wb-stock-sync --history
 
 `--history` читает последние 100 сохранённых проходов и не начинает новую
 синхронизацию.
+
+Перед выбором склада и реальным проходом пользователь может отдельно запустить
+явную read-only проверку. Она требует `WB_TOKEN`, `WB_WAREHOUSE_ID` и свежий CSV,
+проверяет доступность API, наличие выбранного склада и сопоставление баркодов.
+Команда не запускается автоматически, не создаёт запись в истории синхронизации
+и не переходит к `once` или periodic. Разрешены только `GET /api/v3/warehouses`
+и `POST /content/v2/get/cards/list`; запросов `PUT` она не делает. `office_id`
+в результате соответствует полю `officeId`, которое возвращает API склада;
+`type` отражает scope приложения для складов продавца FBS.
+`DRY_RUN=true` остаётся обязательной защитой от записей в обычном режиме; для
+явно запрошенного preflight CLI временно разрешает только read-only сетевой путь.
+Результат `ready` имеет exit code 0, `partial` — 2, `blocked` — 3, а ошибка
+подключения — 4.
+Автоматические тесты используют исключительно `httpx.MockTransport`; реальный
+preflight оператор запускает самостоятельно после отдельного разрешения.
+
+Для ручного preflight в PowerShell введите токен скрытым prompt’ом:
+
+```powershell
+$secret = Read-Host 'WB_TOKEN' -AsSecureString
+$pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
+try {
+    $env:WB_TOKEN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+    $env:MODE = 'once'
+    $env:DRY_RUN = 'true'
+    $env:WB_WAREHOUSE_ID = '<выбранный ID учебного склада>'
+    $env:STOCKS_FILE_PATH = 'C:\exchange\stocks.csv'
+    uv run --locked wb-stock-sync --preflight
+}
+finally {
+    Remove-Item Env:WB_TOKEN -ErrorAction SilentlyContinue
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+    $secret.Dispose()
+}
+```
+
+Подготовка ZIP доступна отдельной командой после фиксации проверенных изменений
+в чистом Git checkout. Укажите внешний путь, например соседнюю папку:
+
+```powershell
+$archive = Join-Path (Split-Path (Get-Location) -Parent) 'wb-stock-sync.zip'
+uv run --locked python scripts/prepare_submission.py $archive
+```
+
+Команда включает `.git`, ограничивает размер 20 000 000 байт, сканирует рабочее
+дерево и Git-объекты всех доступных refs без вывода секретных значений. В архив
+создаётся временная Git-копия: имена refs и commit IDs сохраняются, недостижимые
+объекты не включаются, рабочий `.git` не меняется и история не переписывается.
+Скрипт останавливается при изменениях, секретах, URL с credentials, неполной
+Git-истории или опасных путях. Оригинальные сессии Codex в проектный ZIP не входят и передаются отдельно;
+если бот допускает только одно вложение в неясном формате, сначала уточните формат
+у работодателя. Порядок подготовки описан в [docs/SUBMISSION.md](docs/SUBMISSION.md).
 
 Once и periodic используют один orchestrator и SQLite repository. Periodic
 начинает сразу, затем следует интервалу `SYNC_INTERVAL_SECONDS`; пропущенные

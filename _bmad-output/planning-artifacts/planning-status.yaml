@@ -1,27 +1,28 @@
 date: 2026-12-04
-stage: story-3.1-review-complete-ready-for-commit
+stage: story-3.2-complete-ready-for-commit
 bmad_version: 6.12.4
-branch: codex/story-3-1
+branch: codex/story-3-2
 implementation_authorized: true
 training_api_called: false
 architecture_approval: approved-2026-12-03
 plan_approval: approved-2026-12-03
 formal_epics_workflow: existing-plan-adopted-by-user
 sprint_planning: generated-3-epics-7-stories
-independent_review: story-2.1-complete; story-2.2-complete-blind-edge-verification-acceptance; story-2.3-complete-blind-edge-verification; story-3.1-complete-blind-edge-verification-acceptance
+independent_review: story-2.1-complete; story-2.2-complete-blind-edge-verification-acceptance; story-2.3-complete-blind-edge-verification; story-3.1-complete-blind-edge-verification-acceptance; story-3.2-complete-blind-edge-verification-acceptance
 story_2_1_spec: done
 story_2_2_spec: done
 story_2_3_spec: done
 story_3_1_spec: done
+story_3_2_spec: done
 story_1_1_acceptance: accepted-and-merged-by-user
-manual_ui_acceptance: pending
+manual_ui_acceptance: story-3.1-passed-2026-12-04-user-reported
 real_run: pending-user-only
-next_action: User performs visual acceptance, then controls push/merge; no push automatically. Local implementation commit: 1610a10.
+next_action: Create a local commit and verify an external submission ZIP. User-only real preflight, real once, session export, and delivery remain pending.
 proposed_stories:
   '1.1': done
   '1.2': done
   '2.1': done
   '2.2': done
   '2.3': done
-  '3.1': review
-  '3.2': backlog
+  '3.1': done
+  '3.2': done

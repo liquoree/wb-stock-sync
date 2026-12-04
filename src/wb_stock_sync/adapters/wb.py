@@ -146,6 +146,16 @@ class WBApi:
         warehouse_id = self.settings.warehouse_id
         if warehouse_id is None:
             raise WBApiError("warehouses", "warehouse_id_required")
+        warehouses = await self.list_warehouses(deadline=deadline)
+        matches = [item for item in warehouses if item.id == warehouse_id]
+        if len(matches) != 1:
+            self._verified_warehouse_id = None
+            raise WBApiError("warehouses", "configured_warehouse_not_found")
+        self._verified_warehouse_id = warehouse_id
+        return matches[0]
+
+    async def list_warehouses(self, *, deadline: float | None = None) -> tuple[Warehouse, ...]:
+        """Return the validated warehouses exposed by the read-only list endpoint."""
         payload = await self._request("marketplace", "GET", "/api/v3/warehouses", deadline=deadline)
         if not isinstance(payload, list):
             raise WBApiError("warehouses", "invalid_response_schema")
@@ -169,12 +179,7 @@ class WBApi:
                 raise WBApiError("warehouses", "invalid_response_schema")
             seen.add(item_id)
             warehouses.append(Warehouse(item_id, name, office_id))
-        matches = [item for item in warehouses if item.id == warehouse_id]
-        if len(matches) != 1:
-            self._verified_warehouse_id = None
-            raise WBApiError("warehouses", "configured_warehouse_not_found")
-        self._verified_warehouse_id = warehouse_id
-        return matches[0]
+        return tuple(warehouses)
 
     async def resolve_candidates(self, candidates: Sequence[Candidate]) -> MappingReport:
         if not candidates:

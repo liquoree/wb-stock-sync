@@ -5,7 +5,7 @@ import asyncio
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TextIO
 
 import uvicorn
@@ -14,6 +14,8 @@ from wb_stock_sync.adapters.files import read_snapshot
 from wb_stock_sync.adapters.logging import JsonEventLogger
 from wb_stock_sync.adapters.process_lock import AlreadyRunningError, ProcessLock
 from wb_stock_sync.adapters.repository import RepositoryError, SyncRepository
+from wb_stock_sync.adapters.wb import WBApiError
+from wb_stock_sync.application.preflight import run_preflight
 from wb_stock_sync.application.scheduler import run_periodic
 from wb_stock_sync.application.sync import SyncService
 from wb_stock_sync.domain.csv_rules import InputError, parse_csv
@@ -61,6 +63,9 @@ def main(
     parser.add_argument("--mode", choices=[mode.value for mode in Mode])
     parser.add_argument("--check-csv", action="store_true", help="проверить CSV один раз без сети")
     parser.add_argument(
+        "--preflight", action="store_true", help="явно проверить API и сопоставление без записи"
+    )
+    parser.add_argument(
         "--history", action="store_true", help="показать до 100 сохранённых проходов"
     )
     # Не используем argparse.error: он может включить неизвестный аргумент с секретом.
@@ -74,8 +79,12 @@ def main(
     show_history = arguments.count("--history") == 1
     if show_history:
         arguments.remove("--history")
-    if check_csv and show_history:
-        errors.write("Используйте отдельно --check-csv или --history\n")
+    preflight = arguments.count("--preflight") == 1
+    if preflight:
+        arguments.remove("--preflight")
+    selected_modes = sum((check_csv, show_history, preflight))
+    if selected_modes > 1:
+        errors.write("Используйте отдельно --check-csv, --history или --preflight\n")
         return 3
     if arguments and (
         len(arguments) != 2
@@ -91,6 +100,61 @@ def main(
         configured["DRY_RUN"] = "true"
     try:
         settings = Settings.from_env(configured)
+        if preflight:
+            if settings.mode != Mode.ONCE:
+                errors.write("Для --preflight требуется MODE=once\n")
+                return 3
+            # This explicit branch opts into networking but exposes only WBApi read methods.
+            network_settings = replace(settings, dry_run=False)
+            preflight_logger: JsonEventLogger | None = None
+            try:
+                preflight_logger = JsonEventLogger(settings.log_dir, redactor)
+                result = asyncio.run(
+                    run_preflight(
+                        network_settings,
+                        allow_network=True,
+                        event_sink=preflight_logger.write,
+                    )
+                )
+                output.write(redactor.json(result) + "\n")
+                return {"ready": 0, "partial": 2, "blocked": 3}.get(str(result["status"]), 4)
+            except InputError as error:
+                output.write(
+                    redactor.json(
+                        {
+                            "status": "blocked",
+                            "reason_code": error.code,
+                            "read_only": True,
+                        }
+                    )
+                    + "\n"
+                )
+                return 3
+            except WBApiError as error:
+                authorization_error = error.status_code in (401, 403)
+                output.write(
+                    redactor.json(
+                        {
+                            "status": "blocked",
+                            "reason_code": (
+                                "authorization_error" if authorization_error else error.reason_code
+                            ),
+                            "api_available": error.status_code is not None,
+                            "auth_accepted": False if authorization_error else None,
+                            "read_only": True,
+                        }
+                    )
+                    + "\n"
+                )
+                return 3 if authorization_error else 4
+            except Exception:
+                errors.write(
+                    "Ошибка preflight. Выполнение остановлено без вывода секретных данных.\n"
+                )
+                return 4
+            finally:
+                if preflight_logger is not None:
+                    preflight_logger.close()
         if show_history:
             try:
                 with ProcessLock(settings.data_dir / "sync.lock"):
