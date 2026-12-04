@@ -20,6 +20,103 @@ class RepositoryError(RuntimeError):
     """Безопасная ошибка локального хранилища без текста SQLite."""
 
 
+class ReadOnlyRepository:
+    """SQLite-история для UI без создания БД, миграций или recovery."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        try:
+            wal = Path(f"{path}-wal")
+            mode = "mode=ro" if wal.is_file() else "mode=ro&immutable=1"
+            self.connection = sqlite3.connect(
+                path.resolve().as_uri() + f"?{mode}", uri=True, timeout=5.0
+            )
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA query_only = ON")
+            version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+            if version != SCHEMA_VERSION:
+                raise RepositoryError("database_schema_unsupported")
+        except RepositoryError:
+            self._close_after_initialization_error()
+            raise
+        except (OSError, sqlite3.Error, ValueError):
+            self._close_after_initialization_error()
+            raise RepositoryError("database_unavailable") from None
+
+    def _close_after_initialization_error(self) -> None:
+        connection = getattr(self, "connection", None)
+        if connection is not None:
+            connection.close()
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def history(self, limit: int = 20) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 100:
+            raise ValueError("invalid_history_limit")
+        try:
+            rows = self.connection.execute(
+                "SELECT * FROM sync_runs ORDER BY started_at DESC,id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error:
+            raise RepositoryError("database_read_failed") from None
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        try:
+            row = self.connection.execute(
+                "SELECT * FROM sync_runs WHERE id=?", (run_id,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+        except sqlite3.Error:
+            raise RepositoryError("database_read_failed") from None
+
+    def latest_completed_run(self) -> dict[str, Any] | None:
+        try:
+            row = self.connection.execute(
+                "SELECT * FROM sync_runs WHERE finished_at IS NOT NULL "
+                "ORDER BY started_at DESC,id DESC LIMIT 1"
+            ).fetchone()
+            return dict(row) if row is not None else None
+        except sqlite3.Error:
+            raise RepositoryError("database_read_failed") from None
+
+    def issue_count(self, run_id: str) -> int:
+        try:
+            row = self.connection.execute(
+                "SELECT count(*) FROM row_issues WHERE run_id=?", (run_id,)
+            ).fetchone()
+            return int(row[0])
+        except sqlite3.Error:
+            raise RepositoryError("database_read_failed") from None
+
+    def api_error_count(self, run_id: str) -> int:
+        try:
+            row = self.connection.execute(
+                "SELECT count(*) FROM http_events WHERE run_id=? "
+                "AND (status_code >= 400 OR reason_code IS NOT NULL)",
+                (run_id,),
+            ).fetchone()
+            return int(row[0])
+        except sqlite3.Error:
+            raise RepositoryError("database_read_failed") from None
+
+    def issues_page(
+        self, run_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("invalid_issue_page")
+        try:
+            rows = self.connection.execute(
+                "SELECT line_number,raw_barcode,raw_quantity,reason_code,severity,raw_fields_json "
+                "FROM row_issues WHERE run_id=? ORDER BY line_number,id LIMIT ? OFFSET ?",
+                (run_id, limit, offset),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error:
+            raise RepositoryError("database_read_failed") from None
+
+
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 

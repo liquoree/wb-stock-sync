@@ -8,6 +8,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import TextIO
 
+import uvicorn
+
 from wb_stock_sync.adapters.files import read_snapshot
 from wb_stock_sync.adapters.logging import JsonEventLogger
 from wb_stock_sync.adapters.process_lock import AlreadyRunningError, ProcessLock
@@ -17,6 +19,7 @@ from wb_stock_sync.application.sync import SyncService
 from wb_stock_sync.domain.csv_rules import InputError, parse_csv
 from wb_stock_sync.safety import Redactor
 from wb_stock_sync.settings import ConfigurationError, Mode, Settings
+from wb_stock_sync.web import create_monitor_app
 
 _REASONS = {
     "missing_file": "Файл отсутствует",
@@ -53,7 +56,7 @@ def main(
     errors = sys.stderr if stderr is None else stderr
     redactor = Redactor(source.get("WB_TOKEN", ""))
     parser = argparse.ArgumentParser(
-        description="WB Stock Sync: проверка конфигурации и CSV без сети"
+        description="WB Stock Sync: синхронизация, безопасная проверка и локальный монитор"
     )
     parser.add_argument("--mode", choices=[mode.value for mode in Mode])
     parser.add_argument("--check-csv", action="store_true", help="проверить CSV один раз без сети")
@@ -146,8 +149,21 @@ def main(
             )
             return (2 if report.skipped_rows else 0) if report.candidates else 3
         if settings.mode == Mode.MONITOR:
-            errors.write("Режим monitor появится в Story 3.1.\n")
-            return 3
+            try:
+                uvicorn.run(
+                    create_monitor_app(
+                        settings.data_dir,
+                        settings.stocks_file,
+                        settings.stale_after,
+                    ),
+                    host="127.0.0.1",
+                    port=8000,
+                    access_log=False,
+                    log_level=settings.log_level.lower(),
+                )
+                return 0
+            except KeyboardInterrupt:
+                return 0
         try:
             with ProcessLock(settings.data_dir / "sync.lock"):
                 repository = SyncRepository(

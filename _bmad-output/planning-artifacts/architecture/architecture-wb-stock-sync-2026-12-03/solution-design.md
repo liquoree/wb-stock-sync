@@ -52,7 +52,7 @@ Periodic вернётся к временным сбоям на следующе
 
 ## Конфигурация и модули
 
-Текущая `.env.example` — шаблон, без изменения на этапе проекта. В Story 1 дополнить typed settings: MODE (periodic/once/monitor), CSV_ENCODING, BATCH_SIZE≤1000, интервалы лимитеров, попытки≤3, deadline, timeouts, MAPPING_TTL, DATA_DIR, LOG_DIR. Базовые параметры уже есть: три URL, WB_TOKEN, WB_WAREHOUSE_ID, STOCKS_FILE_PATH, 60/3600 секунд, MAX_CONCURRENCY≤20, DRY_RUN=true. Запись включается явным локальным действием пользователя; агент её не включает. DRY_RUN не использует токен или сеть и работает с fake mapping, реальные read-only проверки требуют отдельного явного режима и разрешения.
+Перечень typed settings и значения по умолчанию поддерживаются в `docs/CONFIGURATION.md`; приложение читает только `os.environ` и не загружает `.env`, поэтому `.env.example` не используется. Параметры включают MODE (periodic/once/monitor), CSV_ENCODING, BATCH_SIZE≤1000, лимитеры, попытки≤3, deadline, timeouts, MAPPING_TTL, DATA_DIR и LOG_DIR. Доступны три назначенных учебных URL, WB_TOKEN, WB_WAREHOUSE_ID, STOCKS_FILE_PATH, 60/3600 секунд, MAX_CONCURRENCY≤20 и DRY_RUN=true. Токен вводится пользователем только локально как переменная текущего процесса и не сохраняется приложением. Запись включается явным локальным действием пользователя; агент её не включает. DRY_RUN не использует токен или сеть и работает с fake mapping.
 
 Warehouse ID обязателен для сетевого режима даже при одном складе. Read-only preflight должен показать ID/имя/тип, пользователь выбирает и задаёт локально; автоматического выбора первого нет. Токен не спрашивать в чате.
 
