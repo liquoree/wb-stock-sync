@@ -164,11 +164,32 @@ def test_module_and_legacy_entry_point_do_not_read_dotenv(
     # Только искусственный .env в pytest tmpdir; пользовательский файл не открывается.
     (tmp_path / ".env").write_text("DRY_RUN=false\nMODE=invalid\n", encoding="utf-8")
     root = Path(__file__).resolve().parents[1]
-    # Имена берём из публичного шаблона, не читаем пользовательский .env.
+    # Сбросить настройки приложения из родительского процесса; dotenv не читается.
     config_keys = {
-        line.partition("=")[0]
-        for line in (root / ".env.example").read_text(encoding="utf-8").splitlines()
-        if "=" in line and not line.startswith("#")
+        "WB_CONTENT_API_BASE_URL",
+        "WB_MARKETPLACE_API_BASE_URL",
+        "WB_COMMON_API_BASE_URL",
+        "WB_TOKEN",
+        "WB_WAREHOUSE_ID",
+        "STOCKS_FILE_PATH",
+        "SYNC_INTERVAL_SECONDS",
+        "STALE_FILE_AFTER_SECONDS",
+        "MAX_CONCURRENCY",
+        "BATCH_SIZE",
+        "MARKETPLACE_INTERVAL_SECONDS",
+        "CONTENT_INTERVAL_SECONDS",
+        "MAX_ATTEMPTS",
+        "RUN_DEADLINE_SECONDS",
+        "CONNECT_TIMEOUT_SECONDS",
+        "REQUEST_TIMEOUT_SECONDS",
+        "POOL_TIMEOUT_SECONDS",
+        "MAPPING_TTL_SECONDS",
+        "DATA_DIR",
+        "LOG_DIR",
+        "MODE",
+        "DRY_RUN",
+        "CSV_ENCODING",
+        "LOG_LEVEL",
     }
     monkeypatch.setenv("LOG_LEVEL", "fixture-invalid")
     monkeypatch.setenv("MAX_CONCURRENCY", "fixture-invalid")
@@ -237,3 +258,24 @@ def test_module_and_legacy_entry_point_do_not_read_dotenv(
             assert (
                 connection.execute("SELECT count(*) FROM sync_runs").fetchone()[0] == expected_runs
             )
+
+
+def test_monitor_mode_starts_only_on_loopback_without_creating_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wb_stock_sync.cli as cli_module
+
+    calls: list[dict[str, object]] = []
+
+    def fake_run(app, **kwargs) -> None:
+        assert app is not None
+        calls.append(kwargs)
+
+    monkeypatch.setattr(cli_module.uvicorn, "run", fake_run)
+    data_dir = tmp_path / "not-created"
+    code, output, errors = invoke(
+        {"MODE": "monitor", "DATA_DIR": str(data_dir), "DRY_RUN": "false"}
+    )
+    assert code == 0 and not output and not errors
+    assert calls == [{"host": "127.0.0.1", "port": 8000, "access_log": False, "log_level": "info"}]
+    assert not data_dir.exists()

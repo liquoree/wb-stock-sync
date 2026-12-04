@@ -1,8 +1,10 @@
 import sqlite3
+from pathlib import Path
 
 import pytest
 
-from wb_stock_sync.adapters.repository import RepositoryError, SyncRepository
+from wb_stock_sync.adapters import repository as repository_module
+from wb_stock_sync.adapters.repository import ReadOnlyRepository, RepositoryError, SyncRepository
 
 
 def test_schema_foreign_keys_and_interrupted_run_recovery(tmp_path) -> None:
@@ -101,3 +103,78 @@ def test_database_with_newer_schema_is_rejected(tmp_path) -> None:
         connection.execute("PRAGMA user_version=9")
     with pytest.raises(RepositoryError, match="database_schema_newer"):
         SyncRepository(database)
+
+
+def test_read_only_repository_closes_connection_when_schema_read_fails(
+    tmp_path, monkeypatch
+) -> None:
+    class Cursor:
+        def fetchone(self):
+            raise sqlite3.DatabaseError("unavailable")
+
+    class Connection:
+        row_factory = None
+        closed = False
+
+        def execute(self, query):
+            if query == "PRAGMA user_version":
+                return Cursor()
+            return self
+
+        def close(self):
+            self.closed = True
+
+    connection = Connection()
+    monkeypatch.setattr(repository_module.sqlite3, "connect", lambda *args, **kwargs: connection)
+
+    with pytest.raises(RepositoryError, match="database_unavailable"):
+        ReadOnlyRepository(tmp_path / "history.sqlite3")
+
+    assert connection.closed
+
+
+def test_read_only_repository_does_not_ignore_wal_without_shared_memory(
+    tmp_path, monkeypatch
+) -> None:
+    class Cursor:
+        def fetchone(self):
+            return (1,)
+
+    class Connection:
+        row_factory = None
+
+        def execute(self, query):
+            return Cursor()
+
+        def close(self):
+            pass
+
+    database = tmp_path / "history.sqlite3"
+    Path(f"{database}-wal").write_bytes(b"pending wal")
+    received: list[str] = []
+
+    def connect(database_uri: str, **kwargs):
+        received.append(database_uri)
+        return Connection()
+
+    monkeypatch.setattr(repository_module.sqlite3, "connect", connect)
+    reader = ReadOnlyRepository(database)
+    reader.close()
+
+    assert "?mode=ro" in received[0]
+    assert "immutable=1" not in received[0]
+
+
+def test_read_only_history_uses_id_as_stable_tiebreaker(tmp_path) -> None:
+    database = tmp_path / "history.sqlite3"
+    repository = SyncRepository(database)
+    run_ids = [repository.create_run("once", None) for _ in range(3)]
+    repository.connection.execute("UPDATE sync_runs SET started_at='2026-12-04T00:00:00+00:00'")
+    repository.connection.commit()
+    repository.close()
+
+    reader = ReadOnlyRepository(database)
+    rows = reader.history(3)
+    reader.close()
+
+    assert [row["id"] for row in rows] == sorted(run_ids, reverse=True)

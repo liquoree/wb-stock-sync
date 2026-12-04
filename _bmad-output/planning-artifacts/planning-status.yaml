@@ -1,26 +1,27 @@
 date: 2026-12-04
-stage: story-2.3-review-complete-ready-for-push
+stage: story-3.1-review-complete-ready-for-commit
 bmad_version: 6.12.4
-branch: codex/story-2-3
+branch: codex/story-3-1
 implementation_authorized: true
 training_api_called: false
 architecture_approval: approved-2026-12-03
 plan_approval: approved-2026-12-03
 formal_epics_workflow: existing-plan-adopted-by-user
 sprint_planning: generated-3-epics-7-stories
-independent_review: story-2.1-complete; story-2.2-complete-blind-edge-verification-acceptance; story-2.3-complete-blind-edge-verification
+independent_review: story-2.1-complete; story-2.2-complete-blind-edge-verification-acceptance; story-2.3-complete-blind-edge-verification; story-3.1-complete-blind-edge-verification-acceptance
 story_2_1_spec: done
 story_2_2_spec: done
 story_2_3_spec: done
+story_3_1_spec: done
 story_1_1_acceptance: accepted-and-merged-by-user
 manual_ui_acceptance: pending
 real_run: pending-user-only
-next_action: User reviews commit e5750fde50a1713e08805546c54e02c40723ab19 and pushes when ready; wait for explicit direction before Story 3.1; do not push automatically
+next_action: Create a local commit for Story 3.1. User performs visual acceptance and controls push/merge; no push automatically.
 proposed_stories:
   '1.1': done
-  '1.2': review
+  '1.2': done
   '2.1': done
   '2.2': done
-  '2.3': review
-  '3.1': backlog
+  '2.3': done
+  '3.1': review
   '3.2': backlog
