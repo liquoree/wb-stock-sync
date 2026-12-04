@@ -92,6 +92,38 @@ def test_warehouse_and_stock_calls_use_exact_hosts_routes_and_json() -> None:
     assert requests[2].url.path == "/api/v3/stocks/7"
 
 
+def test_http_event_sink_redacts_secrets_and_marks_large_bodies_truncated() -> None:
+    events: list[dict[str, object]] = []
+    api = WBApi(settings(), event_sink=lambda event: events.append(dict(event)))
+    response = httpx.Response(
+        200,
+        content=(b"token=synthetic-only-secret " + b"x" * 1_000_100),
+        headers={"Content-Type": "text/plain"},
+        request=httpx.Request(
+            "GET",
+            "https://marketplace-api.essentq.ru/api/v3/warehouses",
+            headers={"Authorization": "synthetic-only-secret", "User-Agent": "test-agent"},
+        ),
+    )
+    api._emit_http_event(
+        "marketplace",
+        "GET",
+        "/api/v3/warehouses?token=must-not-be-recorded",
+        api.clock(),
+        response,
+        None,
+    )
+    event = events[0]
+    assert "?" not in str(event["safe_url"])
+    assert event["body_truncated"] is True
+    assert len(str(event["response_body"])) <= 1_000_000
+    assert "synthetic-only-secret" not in str(event)
+    assert event["safe_headers"] == {
+        "request": {"user_agent": "test-agent"},
+        "response": {"content_type": "text/plain"},
+    }
+
+
 def test_content_catalog_paginates_and_caches_complete_result() -> None:
     requests: list[httpx.Request] = []
     first_page = [one_card(f"sku-{n}", n + 1) for n in range(100)]

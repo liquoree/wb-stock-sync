@@ -25,6 +25,7 @@ def test_index_uses_string_skus_and_detects_ambiguity() -> None:
     assert report.operations[0].quantity == 0
     assert report.operations[0].barcodes == ("00123", "alias")
     assert report.operations[0].line_numbers == (2, 3)
+    assert report.operations[0].source_rows == (("00123", 2), ("alias", 3))
     assert [(issue.barcode, issue.reason_code) for issue in report.issues] == [
         ("ambiguous", "ambiguous_barcode")
     ]

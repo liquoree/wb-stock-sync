@@ -21,6 +21,7 @@ logs/
 data/*.db
 data/*.sqlite
 data/*.sqlite3
+data/*.lock
 *.sqlite-wal
 *.sqlite-shm
 

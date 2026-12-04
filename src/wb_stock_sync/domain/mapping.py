@@ -16,6 +16,7 @@ class StockOperation:
     quantity: int
     barcodes: tuple[str, ...]
     line_numbers: tuple[int, ...]
+    source_rows: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +91,13 @@ def map_candidates(
                 barcodes=tuple(sorted({candidate.barcode for candidate in aliases})),
                 line_numbers=tuple(
                     sorted({line for candidate in aliases for line in candidate.line_numbers})
+                ),
+                source_rows=tuple(
+                    sorted(
+                        (candidate.barcode, line)
+                        for candidate in aliases
+                        for line in candidate.line_numbers
+                    )
                 ),
             )
         )

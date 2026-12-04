@@ -45,6 +45,10 @@ class _DeliveryStopped(Exception):
     pass
 
 
+class DeliveryPersistenceError(Exception):
+    """Storage failed before a write; stop all workers without sending more PUTs."""
+
+
 class StockDelivery:
     """Deliver bounded batches; never infer confirmation from a PUT response."""
 
@@ -63,7 +67,11 @@ class StockDelivery:
         self._jitter = jitter
 
     async def deliver(
-        self, operations: Sequence[StockOperation], snapshot: Snapshot
+        self,
+        operations: Sequence[StockOperation],
+        snapshot: Snapshot,
+        *,
+        on_send: Callable[[Sequence[StockOperation]], None] | None = None,
     ) -> DeliveryReport:
         if not operations:
             return DeliveryReport((), "blocked", "no_operations")
@@ -114,10 +122,19 @@ class StockDelivery:
                         batch, {}, state="skipped", reason=stop_reason[0] or "stopped"
                     )
                 return await self._deliver_batch(
-                    batch, snapshot, deadline, stop_writes, stop_reason
+                    batch, snapshot, deadline, stop_writes, stop_reason, on_send
                 )
 
-        batch_results = await asyncio.gather(*(process(batch) for batch in batches))
+        tasks = [asyncio.create_task(process(batch)) for batch in batches]
+        try:
+            batch_results = await asyncio.gather(*tasks)
+        except BaseException:
+            stop_writes.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         results = {item_id: result for group in batch_results for item_id, result in group.items()}
         if stop_reason[0] == "authorization_error":
             state: RunState = (
@@ -142,6 +159,7 @@ class StockDelivery:
         deadline: float,
         stop_writes: asyncio.Event,
         stop_reason: list[str | None],
+        on_send_callback: Callable[[Sequence[StockOperation]], None] | None,
     ) -> dict[int, DeliveryItemResult]:
         attempts = {item.chrt_id: 0 for item in batch}
         resolved: dict[int, DeliveryItemResult] = {}
@@ -175,6 +193,13 @@ class StockDelivery:
                 active: tuple[StockOperation, ...] = active_pending,
                 sent: set[int] = sent_ids,
             ) -> None:
+                if on_send_callback is not None:
+                    try:
+                        on_send_callback(active)
+                    except Exception:
+                        stop_writes.set()
+                        stop_reason[0] = "database_write_failed"
+                        raise DeliveryPersistenceError from None
                 sent.update(item.chrt_id for item in active)
                 for item in active:
                     attempts[item.chrt_id] += 1
@@ -196,6 +221,13 @@ class StockDelivery:
                 resolved.update(
                     self._results_for(
                         pending, attempts, state="skipped", reason=stop_reason[0] or "stopped"
+                    )
+                )
+                break
+            except DeliveryPersistenceError:
+                resolved.update(
+                    self._results_for(
+                        pending, attempts, state="skipped", reason="database_write_failed"
                     )
                 )
                 break
