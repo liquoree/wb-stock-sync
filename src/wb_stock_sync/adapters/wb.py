@@ -5,7 +5,7 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -25,6 +25,7 @@ from wb_stock_sync.domain.mapping import (
     build_barcode_index,
     map_candidates,
 )
+from wb_stock_sync.safety import Redactor
 from wb_stock_sync.settings import Settings
 
 CATALOG_PAGE_SIZE = 100
@@ -96,12 +97,16 @@ class WBApi:
         monotonic: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         sleep: AsyncSleep = asyncio.sleep,
+        event_sink: Callable[[Mapping[str, object]], None] | None = None,
+        redactor: Redactor | None = None,
     ) -> None:
         self.settings = settings
         self._clock = monotonic
         self.clock = monotonic
         self.wall_clock = wall_clock
         self.sleep = sleep
+        self.event_sink = event_sink
+        self.redactor = redactor or Redactor(settings.token)
         self._marketplace_limiter = AsyncRateLimiter(
             settings.marketplace_interval, clock=monotonic, sleep=sleep
         )
@@ -392,15 +397,19 @@ class WBApi:
             )
         if on_send is not None:
             on_send()
+        started = self._clock()
         try:
             if request_timeout is None:
                 response = await client.request(method, path, json=json)
             else:
                 response = await client.request(method, path, json=json, timeout=request_timeout)
         except httpx.RequestError:
+            self._emit_http_event(api, method, path, started, None, "request_failed")
             raise WBApiError(operation, "request_failed") from None
         except NetworkDisabledError:
+            self._emit_http_event(api, method, path, started, None, "network_disabled")
             raise WBApiError(operation, "network_disabled") from None
+        self._emit_http_event(api, method, path, started, response, None)
         if response.status_code == 429:
             retry_after = parse_retry_after(
                 response.headers.get("Retry-After"), now=self.wall_clock()
@@ -427,6 +436,62 @@ class WBApi:
             return response.json()
         except (ValueError, UnicodeDecodeError):
             raise WBApiError(operation, "invalid_json") from None
+
+    def _emit_http_event(
+        self,
+        api: str,
+        method: str,
+        path: str,
+        started: float,
+        response: httpx.Response | None,
+        reason_code: str | None,
+    ) -> None:
+        if self.event_sink is None:
+            return
+        content = b"" if response is None else response.content
+        limit = 1_000_000
+        truncated = len(content) > limit
+        text = content[:limit].decode("utf-8", errors="replace")
+        if response is not None and text:
+            text = self.redactor.text(text)
+        headers: dict[str, object] = {}
+        if response is not None:
+            request_headers: dict[str, str] = {}
+            try:
+                request = response.request
+            except RuntimeError:
+                request = None
+            if request is not None:
+                for name, value in request.headers.items():
+                    if name.lower() in {"accept", "content-type", "user-agent"}:
+                        request_headers[name.lower().replace("-", "_")] = self.redactor.text(value)
+            response_headers: dict[str, str | float] = {}
+            for name in ("content-type", "date", "x-request-id"):
+                value = response.headers.get(name)
+                if value:
+                    response_headers[name.replace("-", "_")] = self.redactor.text(value)
+            retry_after = parse_retry_after(
+                response.headers.get("Retry-After"), now=self.wall_clock()
+            )
+            if retry_after is not None:
+                response_headers["retry_after_seconds"] = retry_after
+            headers = {"request": request_headers, "response": response_headers}
+        base = self.settings.content_url if api == "content" else self.settings.marketplace_url
+        event: dict[str, object] = {
+            "occurred_at": datetime.fromtimestamp(self.wall_clock(), UTC).isoformat(),
+            "api": api,
+            "method": method,
+            "safe_url": base.rstrip("/") + path.split("?", 1)[0],
+            "status_code": None if response is None else response.status_code,
+            "duration_ms": max(0, round((self._clock() - started) * 1000)),
+            "reason_code": reason_code,
+            "safe_headers": headers,
+            "response_body": text,
+            "body_truncated": truncated,
+        }
+        cleaned = self.redactor.clean(event)
+        if isinstance(cleaned, Mapping):
+            self.event_sink(cleaned)
 
     def _assert_allowlisted(self, api: str, method: str, path: str, payload: object | None) -> None:
         warehouse_id = self.settings.warehouse_id

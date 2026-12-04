@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-03-2026 13:42
-last_updated: 12-04-2026 01:39
+last_updated: 12-04-2026 14:28
 project: wb-stock-sync
 project_key: NOKEY
 tracking_system: file-system
@@ -43,7 +43,7 @@ development_status:
   epic-2: in-progress
   2-1-контракт-wb-склад-и-mapping: done
   2-2-ограниченная-доставка-с-проверкой-результата: done
-  2-3-история-один-проход-и-расписание: backlog
+  2-3-история-один-проход-и-расписание: review
   epic-2-retrospective: optional
 
   epic-3: backlog

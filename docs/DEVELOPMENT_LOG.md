@@ -90,6 +90,16 @@
 - Ручная приёмка: не требуется для этой Story. Реальных preflight/write не выполнялось.
 - Следующий шаг: пользователь выполняет push ветки после проверки локальных коммитов; затем ждать явного указания перед началом Story 2.3. Агент push не выполняет.
 
+## 04.12.2026 — Story 2.3: once/periodic, SQLite history и process safety
+
+- Пользователь согласовал spec Story 2.3 и разрешил реализацию в отдельной ветке `codex/story-2-3`. Добавлены версионируемая SQLite схема с FK и транзакциями, run/items/issues/HTTP events, восстановление `running` как `interrupted`, retention последних 100 завершённых run и локальный rotating JSONL журнал.
+- Подключён единый once/periodic orchestrator: безопасный fake mapping при `DRY_RUN=true`, configured WB mapping/delivery при явном `DRY_RUN=false`, общий OS lock для режимов, asyncio lock, немедленный первый тик и пропуск занятых тиков. SQLite failure до следующего PUT останавливает отправку; retries учитываются в attempts, sent-счётчик считает уникальные `chrtId`.
+- CLI и README отражают режимы, exit codes, данные истории и команды dry-run/periodic/реального once. `.env` не читается. UI `monitor` оставлен для Story 3.1. Учебный API в разработке и тестах не вызывался; fake transport используется для интеграционных проверок.
+- Автоматические проверки: `uv --cache-dir "$env:TEMP/wb-stock-sync-uv-cache" run --locked --offline pytest` — **275 passed**; Ruff check и format check passed; strict mypy passed (20 source files). Включён subprocess once smoke и dry-run со всеми 3038 строками. Для Windows asyncio тестового self-pipe запуск pytest потребовал разрешить внутренний loopback socketpair; внешняя сеть блокировалась test guard/mock transport.
+- Ручная приёмка пользователя: **ожидается** — запустить once с `DRY_RUN=true` и свежим CSV; ожидается ровно один `dry_run` run в SQLite, `confirmed_operations=0` и `network_requests=0`. Автоматический тест уже проверяет эти условия на fixture; ручной запуск не выполнялся.
+- Независимое ревью BMAD: Blind Hunter, Edge Case Hunter и Verification Gap Reviewer. Исправлены CLI periodic coverage, empty dry-run status, ошибки periodic callback, header allowlist, предел rotation, read-only `--history`, режим в summary, передача проверенного CSV в README и классификация process-lock OSError. Три ложных/неприменимых замечания отклонены с обоснованием в spec; deferred findings нет.
+- После review fixes: полный `pytest` — **281 passed**; Ruff check/format check и strict mypy прошли. Учебный API не вызывался. Spec завершён, sprint статус `review`, ручная проверка пользователя ожидается. Создан локальный commit `e5750fde50a1713e08805546c54e02c40723ab19`; рабочее дерево чистое, push не выполнялся.
+
 ## Шаблон следующей записи
 
 Дата и этап / Story:

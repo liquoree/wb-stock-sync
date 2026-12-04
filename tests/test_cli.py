@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +9,8 @@ from unittest.mock import patch
 
 import pytest
 
+from wb_stock_sync.adapters.process_lock import ProcessLock
+from wb_stock_sync.adapters.repository import SyncRepository
 from wb_stock_sync.cli import main
 
 
@@ -17,16 +20,30 @@ def invoke(env: dict[str, str], args: list[str] | None = None) -> tuple[int, str
     return code, output.getvalue(), errors.getvalue()
 
 
-def test_default_config_is_honest_and_offline() -> None:
-    code, output, errors = invoke({})
+def test_default_mode_is_a_persisted_offline_once(tmp_path: Path, monkeypatch) -> None:
+    import wb_stock_sync.application.sync as sync_module
+
+    path = tmp_path / "stocks.csv"
+    path.write_text("баркод;остаток\n001;0\n", encoding="utf-8")
+    original = sync_module.read_snapshot
+    monkeypatch.setattr(
+        sync_module,
+        "read_snapshot",
+        lambda source, *, stale_after: original(source, stale_after=stale_after, settle_seconds=0),
+    )
+    code, output, errors = invoke(
+        {
+            "STOCKS_FILE_PATH": str(path),
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        }
+    )
+    report = json.loads(output)
     assert code == 0 and not errors
-    assert json.loads(output) == {
-        "status": "configuration_ok",
-        "dry_run": True,
-        "mode": "once",
-        "network_enabled": False,
-        "synchronization_implemented": False,
-    }
+    assert report["status"] == "dry_run"
+    assert report["dry_run"] is True and report["network_enabled"] is False
+    assert report["mapped_operations"] == 1
+    assert report["sent_operations"] == report["confirmed_operations"] == 0
 
 
 @pytest.mark.parametrize(
@@ -46,17 +63,99 @@ def test_config_errors_and_unknown_exceptions_are_safe() -> None:
     assert code == 4 and "fixture-secret" not in errors and "Traceback" not in errors
 
 
-def test_live_mode_is_not_accidentally_implemented() -> None:
+def test_live_mode_requires_a_real_file_before_any_api_call(tmp_path: Path) -> None:
     code, output, errors = invoke(
-        {"DRY_RUN": "false", "WB_TOKEN": "fixture-secret", "WB_WAREHOUSE_ID": "7"}
+        {
+            "DRY_RUN": "false",
+            "WB_TOKEN": "fixture-secret",
+            "WB_WAREHOUSE_ID": "7",
+            "STOCKS_FILE_PATH": str(tmp_path / "missing.csv"),
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        }
     )
-    assert code == 3 and not output and "пока не реализован" in errors
-    assert "fixture-secret" not in errors
+    report = json.loads(output)
+    assert code == 3 and not errors
+    assert report["status"] == "blocked" and report["reason_code"] == "missing_file"
+    assert report["network_requests"] == 0
+    assert "fixture-secret" not in output
+
+
+def test_second_cli_does_not_mark_active_run_interrupted(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    repository = SyncRepository(data / "history.sqlite3")
+    active_run = repository.create_run("periodic", None)
+    path = tmp_path / "stocks.csv"
+    path.write_text("баркод;остаток\n001;1\n", encoding="utf-8")
+    try:
+        with ProcessLock(data / "sync.lock"):
+            code, output, errors = invoke(
+                {
+                    "STOCKS_FILE_PATH": str(path),
+                    "DATA_DIR": str(data),
+                    "LOG_DIR": str(tmp_path / "logs"),
+                }
+            )
+        assert code == 3 and not errors
+        assert json.loads(output) == {"status": "blocked", "reason_code": "already_running"}
+        current = repository.get_run(active_run)
+        assert current is not None and current["status"] == "running"
+    finally:
+        repository.close()
+
+
+def test_periodic_cli_dispatch_persists_periodic_mode(tmp_path: Path, monkeypatch) -> None:
+    import wb_stock_sync.application.sync as sync_module
+    import wb_stock_sync.cli as cli_module
+
+    path = tmp_path / "stocks.csv"
+    path.write_text("баркод;остаток\n001;1\n", encoding="utf-8")
+    original = sync_module.read_snapshot
+    monkeypatch.setattr(
+        sync_module,
+        "read_snapshot",
+        lambda source, *, stale_after: original(source, stale_after=stale_after, settle_seconds=0),
+    )
+
+    async def bounded_scheduler(run_once, interval, **kwargs):
+        assert interval == 60
+        await run_once()
+
+    monkeypatch.setattr(cli_module, "run_periodic", bounded_scheduler)
+    code, output, errors = invoke(
+        {
+            "STOCKS_FILE_PATH": str(path),
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        },
+        ["--mode", "periodic"],
+    )
+    report = json.loads(output)
+    assert code == 0 and not errors
+    assert report["status"] == "dry_run" and report["mode"] == "periodic"
+    with sqlite3.connect(tmp_path / "data" / "history.sqlite3") as connection:
+        assert connection.execute("SELECT mode FROM sync_runs").fetchone()[0] == "periodic"
+
+
+def test_history_command_reads_saved_runs_without_starting_sync(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    repository = SyncRepository(data / "history.sqlite3")
+    run_id = repository.create_run("once", None)
+    repository.finish_run(run_id, "dry_run")
+    repository.close()
+
+    code, output, errors = invoke(
+        {"DATA_DIR": str(data), "LOG_DIR": str(tmp_path / "logs")}, ["--history"]
+    )
+    result = json.loads(output)
+    assert code == 0 and not errors
+    assert result["status"] == "history" and result["count"] == 1
+    assert result["runs"][0]["id"] == run_id
 
 
 def test_help_and_mode() -> None:
     assert invoke({}, ["--help"])[0] == 0
-    assert json.loads(invoke({}, ["--mode", "periodic"])[1])["mode"] == "periodic"
+    assert invoke({}, ["--mode", "unknown"])[0] == 3
 
 
 def test_module_and_legacy_entry_point_do_not_read_dotenv(
@@ -82,10 +181,16 @@ def test_module_and_legacy_entry_point_do_not_read_dotenv(
         {
             "DRY_RUN": "true",
             "MODE": "once",
+            "STOCKS_FILE_PATH": str(tmp_path / "stocks.csv"),
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
             "PYTHONIOENCODING": "utf-8",
             "PYTHONPATH": str(root / "tests" / "subprocess_guard"),
         }
     )
+    stocks = tmp_path / "stocks.csv"
+    stocks.write_text("баркод;остаток\n001;0\n", encoding="utf-8")
+    env["STOCKS_FILE_PATH"] = str(stocks)
     probe = subprocess.run(
         [
             sys.executable,
@@ -106,10 +211,13 @@ def test_module_and_legacy_entry_point_do_not_read_dotenv(
         "wb-stock-sync.exe" if os.name == "nt" else "wb-stock-sync"
     )
     assert console.is_file(), "Документированная console-команда должна быть установлена"
-    for command in (
-        [sys.executable, "-m", "wb_stock_sync"],
-        [sys.executable, str(root / "main.py")],
-        [str(console)],
+    for expected_runs, command in enumerate(
+        (
+            [sys.executable, "-m", "wb_stock_sync"],
+            [sys.executable, str(root / "main.py")],
+            [str(console)],
+        ),
+        start=1,
     ):
         result = subprocess.run(
             command,
@@ -123,4 +231,9 @@ def test_module_and_legacy_entry_point_do_not_read_dotenv(
         )
         assert result.returncode == 0
         assert json.loads(result.stdout)["network_enabled"] is False
+        assert json.loads(result.stdout)["status"] == "dry_run"
         assert not result.stderr
+        with sqlite3.connect(tmp_path / "data" / "history.sqlite3") as connection:
+            assert (
+                connection.execute("SELECT count(*) FROM sync_runs").fetchone()[0] == expected_runs
+            )
