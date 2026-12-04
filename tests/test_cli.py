@@ -158,6 +158,21 @@ def test_help_and_mode() -> None:
     assert invoke({}, ["--mode", "unknown"])[0] == 3
 
 
+def test_real_once_still_requires_warehouse_id(tmp_path: Path) -> None:
+    code, output, errors = invoke(
+        {
+            "MODE": "once",
+            "DRY_RUN": "false",
+            "WB_TOKEN": "mock-only-token",
+            "DATA_DIR": str(tmp_path / "data"),
+            "LOG_DIR": str(tmp_path / "logs"),
+        }
+    )
+
+    assert code == 3 and not output
+    assert "WB_WAREHOUSE_ID: обязателен для сетевого режима" in errors
+
+
 def test_preflight_dispatch_is_separate_from_sync_history(tmp_path: Path, monkeypatch) -> None:
     import wb_stock_sync.cli as cli_module
 
@@ -176,9 +191,8 @@ def test_preflight_dispatch_is_separate_from_sync_history(tmp_path: Path, monkey
     code, output, errors = invoke(
         {
             "MODE": "once",
-            "DRY_RUN": "true",
+            "DRY_RUN": "false",
             "WB_TOKEN": "mock-only-token",
-            "WB_WAREHOUSE_ID": "7",
             "DATA_DIR": str(tmp_path / "data"),
             "LOG_DIR": str(tmp_path / "logs"),
         },
@@ -191,6 +205,8 @@ def test_preflight_dispatch_is_separate_from_sync_history(tmp_path: Path, monkey
     assert isinstance(call_options, dict)
     assert call_options["allow_network"] is True
     assert "transport" not in call_options
+    settings = observed["args"][0]
+    assert settings.warehouse_id is None and settings.dry_run is False
     assert not (tmp_path / "data" / "history.sqlite3").exists()
 
 

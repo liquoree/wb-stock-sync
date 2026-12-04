@@ -99,7 +99,7 @@ def main(
     if show_history:
         configured["DRY_RUN"] = "true"
     try:
-        settings = Settings.from_env(configured)
+        settings = Settings.from_env(configured, allow_warehouse_discovery=preflight)
         if preflight:
             if settings.mode != Mode.ONCE:
                 errors.write("Для --preflight требуется MODE=once\n")

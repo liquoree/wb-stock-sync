@@ -63,23 +63,50 @@ def test_preflight_uses_only_read_methods_and_reports_mapping(tmp_path: Path) ->
     assert all(method != "PUT" for method, _ in calls)
 
 
-def test_preflight_blocks_missing_warehouse_without_catalog_request(tmp_path: Path) -> None:
-    calls: list[str] = []
+def test_preflight_without_warehouse_lists_only_warehouses_and_redacts_token(
+    tmp_path: Path,
+) -> None:
+    token = "mock-only-token"
+    path = tmp_path / "stocks.csv"
+    path.write_text("баркод;остаток\n00123;4\n", encoding="utf-8")
+    settings = Settings.from_env(
+        {
+            "MODE": "once",
+            "DRY_RUN": "false",
+            "WB_TOKEN": token,
+            "STOCKS_FILE_PATH": str(path),
+        },
+        allow_warehouse_discovery=True,
+    )
+    calls: list[tuple[str, str]] = []
+    events: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request.url.path)
-        return httpx.Response(200, json=[])
+        calls.append((request.method, request.url.path))
+        assert request.headers["Authorization"] == token
+        assert request.method == "GET"
+        assert request.url.path == "/api/v3/warehouses"
+        return httpx.Response(
+            200,
+            json=[{"id": 7, "name": "Тестовый склад", "officeId": 15}],
+        )
 
     result = asyncio.run(
         run_preflight(
-            make_settings(tmp_path / "stocks.csv"),
+            settings,
             transport=httpx.MockTransport(handler),
+            event_sink=events.append,
         )
     )
 
     assert result["reason_code"] == "configured_warehouse_not_found"
+    assert result["status"] == "blocked"
     assert result["warehouse_found"] is False
-    assert calls == ["/api/v3/warehouses"]
+    assert result["available_warehouses"] == [
+        {"id": 7, "name": "Тестовый склад", "type": "FBS", "office_id": 15}
+    ]
+    assert calls == [("GET", "/api/v3/warehouses")]
+    assert token not in repr(events)
 
 
 def test_preflight_checks_warehouse_but_skips_catalog_without_candidates(tmp_path: Path) -> None:

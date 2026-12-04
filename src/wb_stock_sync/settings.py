@@ -68,6 +68,7 @@ class Settings:
     log_dir: Path = Path("logs")
     csv_encoding: str = "utf-8-sig"
     log_level: str = "INFO"
+    _allow_warehouse_discovery: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for name, actual, allowed in (
@@ -124,11 +125,16 @@ class Settings:
                 raise ConfigurationError(
                     "WB_TOKEN: требуется непустой токен без пробелов/control chars"
                 )
-            if self.warehouse_id is None:
+            if self.warehouse_id is None and not self._allow_warehouse_discovery:
                 raise ConfigurationError("WB_WAREHOUSE_ID: обязателен для сетевого режима")
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        allow_warehouse_discovery: bool = False,
+    ) -> "Settings":
         source = os.environ if env is None else env
         try:
             mode = Mode(source.get("MODE", "once"))
@@ -141,6 +147,7 @@ class Settings:
             mode=mode,
             dry_run=dry_run == "true",
             token=source.get("WB_TOKEN", ""),
+            _allow_warehouse_discovery=allow_warehouse_discovery,
             warehouse_id=(
                 positive_int(source, "WB_WAREHOUSE_ID", 1)
                 if source.get("WB_WAREHOUSE_ID", "")
