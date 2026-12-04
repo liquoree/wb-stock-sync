@@ -15,7 +15,7 @@ story_2_3_spec: done
 story_1_1_acceptance: accepted-and-merged-by-user
 manual_ui_acceptance: pending
 real_run: pending-user-only
-next_action: Review local Story 2.3 commit and push when user instructs; wait for explicit direction before Story 3.1; do not push automatically
+next_action: User reviews commit e5750fde50a1713e08805546c54e02c40723ab19 and pushes when ready; wait for explicit direction before Story 3.1; do not push automatically
 proposed_stories:
   '1.1': done
   '1.2': review
