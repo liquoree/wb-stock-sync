@@ -132,7 +132,7 @@ def test_preflight_checks_warehouse_but_skips_catalog_without_candidates(tmp_pat
     assert calls == ["/api/v3/warehouses"]
 
 
-def test_preflight_reports_partial_csv_and_mapping_details(tmp_path: Path) -> None:
+def test_preflight_allows_mapped_operations_and_reports_skips(tmp_path: Path) -> None:
     path = tmp_path / "stocks.csv"
     path.write_text("баркод;остаток\n00123;4\nmissing;3\nbad;н/д\n", encoding="utf-8")
     settings = Settings(
@@ -158,8 +158,9 @@ def test_preflight_reports_partial_csv_and_mapping_details(tmp_path: Path) -> No
 
     result = asyncio.run(run_preflight(settings, transport=httpx.MockTransport(handler)))
 
-    assert result["status"] == "partial"
+    assert result["status"] == "ready"
     assert result["reason_code"] == "mapping_incomplete"
+    assert result["mapped_operations"] == 1
     assert result["mapping_issue_details"] == [
         {"barcode": "missing", "line_numbers": [3], "reason_code": "unknown_barcode"}
     ]

@@ -72,20 +72,18 @@ async def run_preflight(
         csv_issue_counts = dict(
             sorted(Counter(issue.reason_code for issue in csv_report.issues).items())
         )
-        ready = (
-            not mapping.issues
-            and not csv_report.issues
-            and bool(mapping.operations)
-            and bool(csv_report.candidates)
-        )
-        partial = bool(mapping.operations) and not ready
-        status = "ready" if ready else "partial" if partial else "blocked"
+        # Sync safely skips invalid/conflicting rows and unmapped/ambiguous barcodes,
+        # while delivering only operations whose mappings are unambiguous.
+        ready = bool(mapping.operations) and bool(csv_report.candidates)
+        status = "ready" if ready else "blocked"
         reason_code = (
-            None
-            if ready
+            "mapping_incomplete"
+            if mapping.issues
             else "csv_issues"
-            if csv_report.issues and not mapping.issues
-            else "mapping_incomplete"
+            if csv_report.issues
+            else None
+            if ready
+            else "no_candidates"
         )
         return {
             "status": status,
