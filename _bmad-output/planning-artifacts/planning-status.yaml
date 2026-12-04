@@ -16,7 +16,7 @@ story_3_1_spec: done
 story_1_1_acceptance: accepted-and-merged-by-user
 manual_ui_acceptance: pending
 real_run: pending-user-only
-next_action: Create a local commit for Story 3.1. User performs visual acceptance and controls push/merge; no push automatically.
+next_action: User performs visual acceptance, then controls push/merge; no push automatically. Local implementation commit: 1610a10.
 proposed_stories:
   '1.1': done
   '1.2': done
