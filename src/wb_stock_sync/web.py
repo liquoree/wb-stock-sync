@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import sqlite3
 import stat
 import time
 from pathlib import Path
@@ -53,7 +55,9 @@ _REASON_LABELS = {
 }
 
 
-def _file_state(path: Path, stale_after: int, now: float) -> tuple[str, str]:
+def _file_state(
+    path: Path, stale_after: int, now: float, trusted_sha256: str | None = None
+) -> tuple[str, str]:
     try:
         info = path.stat()
     except FileNotFoundError:
@@ -67,6 +71,15 @@ def _file_state(path: Path, stale_after: int, now: float) -> tuple[str, str]:
             pass
     except OSError:
         return "unreadable", "Не удалось прочитать входной CSV"
+    if trusted_sha256:
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(10_000_001)
+            if hashlib.sha256(data).hexdigest() != trusted_sha256:
+                return "stale", "CSV второго раунда изменён: SHA-256 не совпадает"
+        except OSError:
+            return "unreadable", "Не удалось прочитать входной CSV"
+        return "ready", "Оригинал второго раунда: SHA-256 подтверждён, считается свежим"
     age = now - info.st_mtime
     if age < -5:
         return "stale", "Время изменения CSV находится в будущем"
@@ -89,6 +102,7 @@ def create_monitor_app(
     stale_after: int,
     *,
     clock: Any = time.time,
+    trusted_sha256: str | None = None,
 ) -> FastAPI:
     """Создаёт UI, который не создаёт БД и использует только SQLite mode=ro."""
     template_dir = Path(__file__).with_name("templates")
@@ -102,7 +116,29 @@ def create_monitor_app(
     @app.get("/", response_class=HTMLResponse, name="monitor")
     def monitor(request: Request, run_id: str | None = None, page: str = "1") -> HTMLResponse:
         database_path = data_dir / "history.sqlite3"
-        file_status, file_message = _file_state(stocks_file, stale_after, clock())
+        file_status, file_message = _file_state(stocks_file, stale_after, clock(), trusted_sha256)
+        marked_orders: list[dict[str, Any]] = []
+        marking_error = None
+        marking_path = data_dir / "round-two.sqlite3"
+        if marking_path.is_file():
+            try:
+                connection = sqlite3.connect(
+                    marking_path.absolute().as_uri() + "?mode=ro", uri=True
+                )
+                connection.row_factory = sqlite3.Row
+                try:
+                    marked_orders = [
+                        dict(row)
+                        for row in connection.execute(
+                            "SELECT o.order_id,o.stage,s.supply_id FROM marked_orders o "
+                            "LEFT JOIN supplies s ON s.name=o.supply_name "
+                            "ORDER BY o.order_id LIMIT 1000"
+                        )
+                    ]
+                finally:
+                    connection.close()
+            except sqlite3.Error:
+                marking_error = "История маркировки недоступна для чтения"
         history: list[dict[str, Any]] = []
         selected: dict[str, Any] | None = None
         last_completed: dict[str, Any] | None = None
@@ -156,6 +192,8 @@ def create_monitor_app(
         running = next((run for run in history if run.get("status") == "running"), None)
         view = {
             "request": request,
+            "marked_orders": marked_orders,
+            "marking_error": marking_error,
             "file_status": file_status,
             "file_message": file_message,
             "history": history,

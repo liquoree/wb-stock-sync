@@ -330,7 +330,7 @@ async def run_round_two(
                     transport=transport,
                     allow_network=allow_network,
                 )
-                result = await service.run_once(mode="round_two")
+                result = await service.run_once(mode="periodic")
                 display({**result, "event": "stocks", "warehouse_label": label})
                 await asyncio.sleep(settings.marketplace_interval)
             processor = MarkedOrders(api, state, codes, set(selected.values()), source, markings)

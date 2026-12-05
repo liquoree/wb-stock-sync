@@ -23,6 +23,8 @@ data/*.sqlite3
 data/*.lock
 *.sqlite-wal
 *.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
 
 # Build artifacts
 build/

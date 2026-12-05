@@ -220,6 +220,9 @@ def main(
                         settings.data_dir,
                         settings.stocks_file,
                         settings.stale_after,
+                        **(
+                            {"trusted_sha256": settings.source_sha256} if settings.round_two else {}
+                        ),
                     ),
                     host="127.0.0.1",
                     port=8000,

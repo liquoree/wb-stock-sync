@@ -42,6 +42,21 @@
   {% if storage_error %}
   <div class="banner warn" role="alert">{{ storage_error }}</div>
   {% endif %}
+  {% if marked_orders or marking_error %}
+  <section>
+    <h2>Поставки и маркировка второго раунда</h2>
+    {% if marking_error %}<p role="alert">{{ marking_error }}</p>{% endif %}
+    <table>
+      <thead><tr><th>Задание</th><th>Поставка</th><th>Этап</th></tr></thead>
+      <tbody>{% for order in marked_orders %}
+        <tr><td>{{ order.order_id }}</td><td>{{ order.supply_id or 'создаётся' }}</td>
+        <td>{{ {'reserved': 'Код зарезервирован', 'adding': 'Проверка добавления в поставку',
+                'marking': 'Маркировка ожидает подтверждения',
+                'confirmed': 'Код подтверждён чтением WB'}.get(order.stage, order.stage) }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </section>
+  {% endif %}
   {% if run_not_found %}
   <div class="banner warn" role="alert">Запуск не найден. <a href="/">Вернуться к актуальной истории</a>.</div>
   {% endif %}

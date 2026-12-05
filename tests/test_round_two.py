@@ -9,6 +9,8 @@ import httpx
 import pytest
 
 from wb_stock_sync.adapters.files import assert_snapshot_current, read_snapshot
+from wb_stock_sync.adapters.logging import JsonEventLogger
+from wb_stock_sync.adapters.repository import SyncRepository
 from wb_stock_sync.adapters.wb import WBApi, WBApiError
 from wb_stock_sync.application.round_two import MarkedOrders, RoundTwoState, parse_codes
 from wb_stock_sync.domain.csv_rules import InputError, parse_csv
@@ -16,6 +18,111 @@ from wb_stock_sync.settings import Settings
 
 CODE_A = "010123456789012321serialA\x1d93abcd"
 CODE_B = "010123456789012321serialB\x1d93efgh"
+
+
+def test_full_runner_uses_existing_schema_and_separates_stock_writes(tmp_path, monkeypatch):
+    import wb_stock_sync.application.round_two as round_module
+    import wb_stock_sync.application.sync as sync_module
+
+    source = snapshot(
+        tmp_path / "stocks.csv", "баркод;склад;остаток\n001;Основной;3\n001;Химки;9\n".encode()
+    )
+    marking = snapshot(tmp_path / "codes.txt", CODE_A.encode())
+    settings = Settings(
+        dry_run=False,
+        token="test",
+        round_two=True,
+        source_sha256=source.sha256,
+        stocks_file=source.path,
+        marking_file=marking.path,
+        data_dir=tmp_path / "data",
+    )
+    repository = SyncRepository(settings.data_dir / "history.sqlite3")
+    logger = JsonEventLogger(tmp_path / "logs", repository.redactor)
+    stored = {}
+    sent = []
+
+    class EndSimulation(BaseException):
+        pass
+
+    def handler(request):
+        path = request.url.path
+        if path == "/api/v3/warehouses":
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 7, "name": "Основной склад", "officeId": 1},
+                    {"id": 8, "name": "Склад Химки", "officeId": 1},
+                ],
+            )
+        if path == "/content/v2/get/cards/list":
+            return httpx.Response(
+                200,
+                json={
+                    "cards": [{"sizes": [{"chrtID": 11, "skus": ["001"]}]}],
+                    "cursor": {"total": 1},
+                },
+            )
+        if path.startswith("/api/v3/stocks/"):
+            warehouse = int(path.rsplit("/", 1)[1])
+            body = json.loads(request.content)
+            if request.method == "PUT":
+                sent.append((warehouse, body["stocks"]))
+                stored[warehouse] = body["stocks"][0]["amount"]
+                return httpx.Response(204)
+            return httpx.Response(
+                200, json={"stocks": [{"chrtId": 11, "amount": stored[warehouse]}]}
+            )
+        if path == "/api/v3/orders/new":
+            return httpx.Response(200, json={"orders": []})
+        raise AssertionError(path)
+
+    original_init = WBApi.__init__
+
+    def fast_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self._marketplace_limiter.interval = 0
+        self._content_limiter.interval = 0
+
+    original_read = read_snapshot
+
+    def fast_read(*args, **kwargs):
+        return original_read(*args, **kwargs, settle_seconds=0)
+
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr(WBApi, "__init__", fast_init)
+    monkeypatch.setattr(round_module, "read_snapshot", fast_read)
+    monkeypatch.setattr(sync_module, "read_snapshot", fast_read)
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+    results = []
+
+    def display(result):
+        results.append(result)
+        if result.get("event") == "marked_orders":
+            raise EndSimulation
+
+    try:
+        for _ in range(2):
+            with pytest.raises(EndSimulation):
+                asyncio.run(
+                    round_module.run_round_two(
+                        settings,
+                        repository,
+                        logger,
+                        display,
+                        transport=httpx.MockTransport(handler),
+                    )
+                )
+        assert sent == [(7, [{"chrtId": 11, "amount": 3}]), (8, [{"chrtId": 11, "amount": 9}])]
+        stocks = [r for r in results if r.get("event") == "stocks"]
+        assert len(stocks) == 2
+        assert all(r["status"] == "completed" and r["confirmed_operations"] == 1 for r in stocks)
+        assert len([r for r in results if r.get("event") == "stock_replay_prevented"]) == 2
+    finally:
+        logger.close()
+        repository.close()
 
 
 def snapshot(path: Path, data: bytes):
@@ -61,6 +168,32 @@ def test_codes_preserve_gs_and_reject_duplicates():
         parse_codes((CODE_A + "\n" + CODE_A).encode())
     with pytest.raises(InputError, match="invalid_marking_code"):
         parse_codes(CODE_A.replace("\x1d", "").encode())
+
+
+def test_monitor_shows_marking_without_codes_and_accepts_pinned_old_file(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from wb_stock_sync.web import create_monitor_app
+
+    source = snapshot(tmp_path / "stocks.csv", b"old source")
+    os.utime(source.path, (1, 1))
+    state = RoundTwoState(tmp_path / "round-two.sqlite3")
+    state.reserve(42, "supply", (CODE_A,))
+    state.stage(42, "confirmed")
+    with state.db:
+        state.db.execute("INSERT INTO supplies VALUES('supply','WB-GI-test',1)")
+    state.close()
+    before = (tmp_path / "round-two.sqlite3").read_bytes()
+    with TestClient(
+        create_monitor_app(tmp_path, source.path, 3600, trusted_sha256=source.sha256)
+    ) as client:
+        response = client.get("/")
+        assert response.status_code == 200
+        assert "SHA-256 подтверждён" in response.text
+        assert "WB-GI-test" in response.text
+        assert "Код подтверждён чтением WB" in response.text
+        assert CODE_A not in response.text
+    assert (tmp_path / "round-two.sqlite3").read_bytes() == before
 
 
 def test_reservations_survive_restart_and_never_reuse_code(tmp_path):

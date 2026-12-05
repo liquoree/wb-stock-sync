@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Check', 'Preflight', 'Run')]
+    [ValidateSet('Check', 'Preflight', 'Run', 'Monitor')]
     [string]$Action = 'Check',
     [string]$StocksFile = (Join-Path $env:USERPROFILE 'Downloads/stocks (2).csv'),
     [string]$MarkingFile = (Join-Path $env:USERPROFILE 'Downloads/коды_маркировки.txt')
@@ -19,6 +19,10 @@ $env:MODE = 'once'
 $env:DRY_RUN = 'true'
 if ($Action -eq 'Check') {
     uv run --locked wb-stock-sync
+    exit $LASTEXITCODE
+}
+if ($Action -eq 'Monitor') {
+    uv run --locked wb-stock-sync --mode monitor
     exit $LASTEXITCODE
 }
 if (-not $env:WB_TOKEN) {
