@@ -220,24 +220,84 @@ class WBApi:
         return cast(str, payload["id"])
 
     async def supply_orders(self, supply_id: str) -> list[int]:
-        payload = await self._request("marketplace", "GET", f"/api/v3/supplies/{supply_id}/orders")
-        if not isinstance(payload, dict) or not isinstance(payload.get("orders"), list):
+        try:
+            payload = await self._request(
+                "marketplace", "GET", f"/api/marketplace/v3/supplies/{supply_id}/order-ids"
+            )
+        except WBApiError as error:
+            if error.status_code not in (404, 405):
+                raise
+            payload = await self._request(
+                "marketplace", "GET", f"/api/v3/supplies/{supply_id}/orders"
+            )
+        rows = payload.get("orderIds", payload.get("orders")) if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
             raise WBApiError("supplies", "invalid_response_schema")
-        ids = [item.get("id") if isinstance(item, dict) else item for item in payload["orders"]]
+        ids = [item.get("id") if isinstance(item, dict) else item for item in rows]
         if any(type(item) is not int for item in ids):
             raise WBApiError("supplies", "invalid_response_schema")
         return cast(list[int], ids)
 
     async def add_order(self, supply_id: str, order_id: int) -> None:
-        await self._request(
-            "marketplace",
-            "PATCH",
-            f"/api/v3/supplies/{supply_id}/orders/{order_id}",
-            expected_status=204,
+        try:
+            await self._request(
+                "marketplace",
+                "PATCH",
+                f"/api/marketplace/v3/supplies/{supply_id}/orders",
+                json={"orders": [order_id]},
+                expected_status=204,
+            )
+
+        except WBApiError as error:
+            if error.status_code not in (404, 405):
+                raise
+            await self._request(
+                "marketplace",
+                "PATCH",
+                f"/api/v3/supplies/{supply_id}/orders/{order_id}",
+                expected_status=204,
+            )
+
+    async def order_status(self, order_id: int) -> str:
+        payload = await self._request(
+            "marketplace", "POST", "/api/v3/orders/status", json={"orders": [order_id]}
         )
+        if not isinstance(payload, dict) or not isinstance(payload.get("orders"), list):
+            raise WBApiError("orders_status", "invalid_response_schema")
+        matches = [o for o in payload["orders"] if isinstance(o, dict) and o.get("id") == order_id]
+        if len(matches) != 1 or not isinstance(matches[0].get("supplierStatus"), str):
+            raise WBApiError("orders_status", "invalid_response_schema")
+        return cast(str, matches[0]["supplierStatus"])
 
     async def get_order_meta(self, order_id: int) -> dict[str, Any]:
-        payload = await self._request("marketplace", "GET", f"/api/v3/orders/{order_id}/meta")
+        try:
+            payload = await self._request(
+                "marketplace",
+                "POST",
+                "/api/marketplace/v3/orders/meta",
+                json={"orders": [order_id]},
+            )
+        except WBApiError as error:
+            if error.status_code not in (404, 405):
+                raise
+            payload = await self._request("marketplace", "GET", f"/api/v3/orders/{order_id}/meta")
+        if isinstance(payload, dict) and isinstance(payload.get("orders"), list):
+            matches = [
+                o for o in payload["orders"] if isinstance(o, dict) and o.get("id") == order_id
+            ]
+            if len(matches) != 1 or not isinstance(matches[0].get("metaDetails"), list):
+                raise WBApiError("meta", "invalid_response_schema")
+            details = [
+                m
+                for m in matches[0]["metaDetails"]
+                if isinstance(m, dict) and m.get("key") == "sgtin"
+            ]
+            values: list[str] = []
+            for detail in details:
+                raw_value = detail.get("value")
+                entries = raw_value if isinstance(raw_value, list) else [raw_value]
+                values.extend(v for v in entries if isinstance(v, str) and v)
+            return {"sgtin": {"value": values}}
         if not isinstance(payload, dict) or not isinstance(payload.get("meta"), dict):
             raise WBApiError("meta", "invalid_response_schema")
         return cast(dict[str, Any], payload["meta"])
@@ -331,8 +391,13 @@ class WBApi:
                 or item["amount"] < 0
             ):
                 raise WBApiError("read_stocks", "invalid_response_schema")
-            if item["chrtId"] not in requested or item["chrtId"] in returned:
+            if item["chrtId"] not in requested:
                 raise WBApiError("read_stocks", "invalid_response_schema")
+            if item["chrtId"] in returned:
+                previous = next(row for row in result if row.chrt_id == item["chrtId"])
+                if not self.settings.round_two or previous.amount != item["amount"]:
+                    raise WBApiError("read_stocks", "invalid_response_schema")
+                continue
             returned.add(item["chrtId"])
             result.append(InventoryStock(item["chrtId"], item["amount"]))
         return tuple(result)
@@ -625,6 +690,7 @@ class WBApi:
             or re.fullmatch(r"/api/v3/supplies\?limit=1000&next=[0-9]+", path)
             or re.fullmatch(r"/api/v3/supplies/[A-Za-z0-9-]+/orders", path)
             or re.fullmatch(r"/api/v3/orders/[1-9][0-9]*/meta", path)
+            or re.fullmatch(r"/api/marketplace/v3/supplies/[A-Za-z0-9-]+/order-ids", path)
         ):
             return payload is None
         if method == "POST" and path == "/api/v3/supplies":
@@ -633,6 +699,21 @@ class WBApi:
                 and set(payload) == {"name"}
                 and isinstance(payload["name"], str)
                 and 1 <= len(payload["name"]) <= 128
+            )
+        if (
+            method == "POST"
+            and path in ("/api/marketplace/v3/orders/meta", "/api/v3/orders/status")
+        ) or (
+            method == "PATCH"
+            and re.fullmatch(r"/api/marketplace/v3/supplies/[A-Za-z0-9-]+/orders", path)
+        ):
+            return (
+                isinstance(payload, dict)
+                and set(payload) == {"orders"}
+                and isinstance(payload["orders"], list)
+                and len(payload["orders"]) == 1
+                and type(payload["orders"][0]) is int
+                and payload["orders"][0] > 0
             )
         if method == "PATCH" and re.fullmatch(
             r"/api/v3/supplies/[A-Za-z0-9-]+/orders/[1-9][0-9]*", path

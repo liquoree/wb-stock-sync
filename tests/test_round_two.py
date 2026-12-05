@@ -211,7 +211,11 @@ def test_reservations_survive_restart_and_never_reuse_code(tmp_path):
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
-def test_order_supply_marking_readback_and_no_replay(tmp_path, ambiguous):
+@pytest.mark.parametrize("limited_api", [False, True])
+@pytest.mark.parametrize("rate_limit_first", [False, True])
+def test_order_supply_marking_readback_and_no_replay(
+    tmp_path, ambiguous, limited_api, rate_limit_first
+):
     source = snapshot(tmp_path / "stocks.csv", b"source")
     markings = snapshot(tmp_path / "codes.txt", CODE_A.encode())
     state = RoundTwoState(tmp_path / "state.sqlite3")
@@ -235,7 +239,7 @@ def test_order_supply_marking_readback_and_no_replay(tmp_path, ambiguous):
                             "id": 42,
                             "article": "TS-0182",
                             "warehouseId": 7,
-                            "skus": ["01234567890123"],
+                            "skus": ["alias" if limited_api else "01234567890123"],
                         },
                         {
                             "id": 43,
@@ -248,16 +252,39 @@ def test_order_supply_marking_readback_and_no_replay(tmp_path, ambiguous):
             )
         if path == "/api/v3/supplies":
             if method == "GET":
+                if limited_api:
+                    return httpx.Response(405)
                 return httpx.Response(200, json={"supplies": supplies, "next": 0})
             supplies.append({"id": "WB-GI-test", "name": json.loads(request.content)["name"]})
             return httpx.Response(201, json={"id": "WB-GI-test"})
-        if path == "/api/v3/supplies/WB-GI-test/orders":
-            return httpx.Response(200, json={"orders": [{"id": i} for i in members]})
-        if path.endswith("/orders/42"):
+        if path == "/content/v2/get/cards/list":
+            return httpx.Response(
+                200,
+                json={
+                    "cards": [{"sizes": [{"chrtID": 11, "skus": ["alias", "01234567890123"]}]}],
+                    "cursor": {"total": 1},
+                },
+            )
+        if path == "/api/marketplace/v3/supplies/WB-GI-test/order-ids":
+            return httpx.Response(200, json={"orderIds": members})
+        if path == "/api/v3/orders/status":
+            return httpx.Response(
+                200,
+                json={
+                    "orders": [{"id": 42, "supplierStatus": "confirm" if 42 in members else "new"}]
+                },
+            )
+        if path == "/api/marketplace/v3/supplies/WB-GI-test/orders":
+            if rate_limit_first and writes.count((method, path)) == 1:
+                return httpx.Response(429, headers={"Retry-After": "0"})
+            assert json.loads(request.content) == {"orders": [42]}
             members.append(42)
             return httpx.Response(204)
-        if path == "/api/v3/orders/42/meta":
-            return httpx.Response(200, json={"meta": {"sgtin": {"value": attached}}})
+        if path == "/api/marketplace/v3/orders/meta":
+            return httpx.Response(
+                200,
+                json={"orders": [{"id": 42, "metaDetails": [{"key": "sgtin", "value": attached}]}]},
+            )
         if path.endswith("/meta/sgtin"):
             attached.extend(json.loads(request.content)["sgtins"])
             if ambiguous:
@@ -279,7 +306,14 @@ def test_order_supply_marking_readback_and_no_replay(tmp_path, ambiguous):
             processor = MarkedOrders(api, state, parse_codes(markings.data), {7}, source, markings)
             # время монотонно растёт независимо от реальных ожиданий в mock
             api._marketplace_limiter.interval = 0
+            api._content_limiter.interval = 0
             result = await processor.poll()
+            if rate_limit_first:
+                assert result["status"] == "partial"
+                assert (
+                    state.db.execute("SELECT stage FROM marked_orders").fetchone()[0] == "reserved"
+                )
+                result = await processor.poll()
             assert [o["order_id"] for o in result["confirmed_orders"]] == [42]
             count = len(writes)
             await processor.poll()
@@ -299,3 +333,164 @@ def test_order_supply_marking_readback_and_no_replay(tmp_path, ambiguous):
         asyncio.run(run())
     finally:
         state.close()
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_round_two_readback_collapses_only_identical_duplicates(conflicting):
+    def handler(request):
+        if request.url.path == "/api/v3/warehouses":
+            return httpx.Response(200, json=[{"id": 7, "name": "FBS", "officeId": 1}])
+        return httpx.Response(
+            200,
+            json={
+                "stocks": [
+                    {"chrtId": 11, "amount": 3},
+                    {"chrtId": 11, "amount": 4 if conflicting else 3},
+                ]
+            },
+        )
+
+    async def run():
+        settings = Settings(
+            dry_run=False, token="test", round_two=True, source_sha256="0" * 64, warehouse_id=7
+        )
+        async with WBApi(settings, transport=httpx.MockTransport(handler)) as api:
+            api._marketplace_limiter.interval = 0
+            await api.verify_warehouse()
+            if conflicting:
+                with pytest.raises(WBApiError, match="invalid_response_schema"):
+                    await api.read_stocks([11])
+            else:
+                rows = await api.read_stocks([11])
+                assert len(rows) == 1 and rows[0].amount == 3
+
+    asyncio.run(run())
+
+
+def test_saved_readback_reconciliation_rejects_conflicts(tmp_path):
+    from wb_stock_sync.domain.mapping import StockOperation
+    from wb_stock_sync.maintenance import reconcile_logged_readbacks
+
+    repository = SyncRepository(tmp_path / "history.sqlite3")
+    try:
+        run = repository.create_run("periodic", 7)
+        repository.save_items(
+            run,
+            (StockOperation(11, 3, ("a",), (2,)), StockOperation(12, 5, ("b",), (3,))),
+            simulated=False,
+        )
+        repository.record_send_attempt(run, [11, 12])
+        for rows in (
+            [{"chrtId": 11, "amount": 3}, {"chrtId": 11, "amount": 3}],
+            [{"chrtId": 12, "amount": 5}, {"chrtId": 12, "amount": 6}],
+        ):
+            repository.record_http_event(
+                run,
+                {
+                    "occurred_at": "2026-12-05T00:00:00Z",
+                    "api": "marketplace",
+                    "method": "POST",
+                    "safe_url": "https://marketplace-api.essentq.ru/api/v3/stocks/7",
+                    "status_code": 200,
+                    "duration_ms": 1,
+                    "response_body": json.dumps({"stocks": rows}),
+                },
+            )
+        assert reconcile_logged_readbacks(repository.connection, run) == 1
+        assert (
+            repository.connection.execute(
+                "SELECT state FROM sync_items WHERE run_id=? AND chrt_id=12", (run,)
+            ).fetchone()[0]
+            != "confirmed"
+        )
+    finally:
+        repository.close()
+
+
+def test_maintenance_unblocks_live_service_without_stock_or_order_writes(tmp_path, monkeypatch):
+    import wb_stock_sync.maintenance as maintenance
+
+    source = snapshot(tmp_path / "stocks.csv", b"source")
+    markings = snapshot(tmp_path / "codes.txt", CODE_A.encode())
+    state = RoundTwoState(tmp_path / "round-two.sqlite3")
+    state.reserve(42, "existing-name", (CODE_A,))
+    with state.db:
+        state.db.execute("INSERT INTO stock_starts VALUES(7,?)", (source.sha256,))
+    state.close()
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == "/api/v3/supplies":
+            return httpx.Response(201, json={"id": "WB-GI-test"})
+        if request.url.path == "/api/v3/orders/new":
+            return httpx.Response(
+                200,
+                json={
+                    "orders": [
+                        {
+                            "id": 42,
+                            "article": "TS-0182",
+                            "warehouseId": 7,
+                            "skus": ["01234567890123"],
+                        }
+                    ]
+                },
+            )
+        raise AssertionError((request.method, request.url.path))
+
+    class MockApi(maintenance.MaintenanceApi):
+        def __init__(self, settings, **kwargs):
+            super().__init__(settings, transport=httpx.MockTransport(handler))
+            self._marketplace_limiter.interval = 0
+
+    original_read = maintenance.read_snapshot
+    monkeypatch.setattr(maintenance, "MaintenanceApi", MockApi)
+    monkeypatch.setattr(
+        maintenance,
+        "read_snapshot",
+        lambda *args, **kw: original_read(*args, **kw, settle_seconds=0),
+    )
+    settings = Settings(
+        round_two=True,
+        source_sha256=source.sha256,
+        dry_run=False,
+        token="test",
+        data_dir=tmp_path,
+        stocks_file=source.path,
+        marking_file=markings.path,
+    )
+    first = asyncio.run(maintenance.maintain(settings, "prepare"))
+    second = asyncio.run(maintenance.maintain(settings, "prepare"))
+    assert first["supplies"][0]["supply_id"] == "WB-GI-test"
+    assert second["issues"] == []
+    assert calls.count(("POST", "/api/v3/supplies")) == 1
+    assert all(method != "PUT" and method != "PATCH" for method, _ in calls)
+    assert ("GET", "/api/v3/supplies") not in calls
+
+
+def test_maintenance_retries_only_explicit_rate_limit_rejection():
+    from wb_stock_sync.maintenance import MaintenanceApi
+
+    now = [100.0]
+    calls = []
+
+    async def sleep(seconds):
+        now[0] += seconds
+
+    def handler(request):
+        calls.append(request.method)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "8"})
+        return httpx.Response(201, json={"id": "WB-GI-test"})
+
+    async def run():
+        settings = Settings(round_two=True, source_sha256="0" * 64, dry_run=False, token="test")
+        async with MaintenanceApi(
+            settings, transport=httpx.MockTransport(handler), monotonic=lambda: now[0], sleep=sleep
+        ) as api:
+            assert await api.create_supply("supply") == "WB-GI-test"
+        assert calls == ["POST", "POST"]
+        assert now[0] >= 108
+
+    asyncio.run(run())

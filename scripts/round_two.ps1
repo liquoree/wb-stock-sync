@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Check', 'Preflight', 'Run', 'Monitor')]
+    [ValidateSet('Check', 'Preflight', 'Run', 'Monitor', 'Diagnose', 'Prepare', 'Reconcile', 'Fulfill', 'Watch')]
     [string]$Action = 'Check',
     [string]$StocksFile = (Join-Path $env:USERPROFILE 'Downloads/stocks (2).csv'),
     [string]$MarkingFile = (Join-Path $env:USERPROFILE 'Downloads/коды_маркировки.txt')
@@ -36,6 +36,11 @@ if (-not $env:WB_TOKEN) {
 }
 if ($Action -eq 'Preflight') {
     uv run --locked wb-stock-sync --preflight
+    exit $LASTEXITCODE
+}
+if ($Action -in @('Diagnose', 'Prepare', 'Reconcile', 'Fulfill', 'Watch')) {
+    $env:DRY_RUN = 'false'
+    uv run --locked python -m wb_stock_sync.maintenance ($Action.ToLowerInvariant())
     exit $LASTEXITCODE
 }
 $env:MODE = 'periodic'

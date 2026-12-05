@@ -126,7 +126,13 @@ class MarkedOrders:
         row = self.state.db.execute("SELECT * FROM supplies WHERE name=?", (name,)).fetchone()
         if row is not None and row["supply_id"]:
             return str(row["supply_id"])
-        matches = [s for s in await self.api.list_supplies() if s.get("name") == name]
+        try:
+            supplies = await self.api.list_supplies()
+        except WBApiError as error:
+            if error.status_code != 405:
+                raise
+            supplies = []
+        matches = [s for s in supplies if s.get("name") == name]
         if len(matches) > 1 or any(s.get("done") for s in matches):
             raise InputError("supply_name_conflict")
         if matches:
@@ -141,7 +147,15 @@ class MarkedOrders:
                     "INSERT OR REPLACE INTO supplies(name,attempted) VALUES(?,1)", (name,)
                 )
             self.check_inputs()
-            supply_id = await self.api.create_supply(name)
+            try:
+                supply_id = await self.api.create_supply(name)
+            except WBApiError as error:
+                if error.status_code in (400, 401, 403, 405, 429):
+                    with self.state.db:
+                        self.state.db.execute(
+                            "UPDATE supplies SET attempted=0 WHERE name=?", (name,)
+                        )
+                raise
         with self.state.db:
             self.state.db.execute(
                 "INSERT OR REPLACE INTO supplies(name,supply_id,attempted) VALUES(?,?,1)",
@@ -149,7 +163,7 @@ class MarkedOrders:
             )
         return supply_id
 
-    async def poll(self) -> dict[str, Any]:
+    async def reserve_new(self) -> tuple[int, list[dict[str, Any]]]:
         self.check_inputs()
         orders = await self.api.list_new_orders()
         issues: list[dict[str, Any]] = []
@@ -167,6 +181,17 @@ class MarkedOrders:
                 continue
             gtins = {s.zfill(14) for s in skus if s.isascii() and s.isdigit()}
             available = tuple(c for gtin in sorted(gtins) for c in self.codes.get(gtin, ()))
+            if not available:
+                index = await self.api._load_catalog()
+                order_ids = {i for sku in skus for i in index.get(sku, ())}
+                if len(order_ids) == 1:
+                    available = tuple(
+                        code
+                        for gtin, values in self.codes.items()
+                        if set(index.get(gtin, ())) == order_ids
+                        or (gtin.startswith("0") and set(index.get(gtin[1:], ())) == order_ids)
+                        for code in values
+                    )
             group = json.dumps(
                 [
                     order["warehouseId"],
@@ -180,7 +205,18 @@ class MarkedOrders:
             name = f"WB-Stock-Sync-R2-{self.source.sha256[:8]}-{suffix}"
             reserved = self.state.reserve(order_id, name, available)
             if reserved is None:
-                issues.append({"order_id": order_id, "reason_code": "no_matching_unused_code"})
+                issues.append(
+                    {
+                        "order_id": order_id,
+                        "reason_code": "no_matching_unused_code",
+                        "order_skus": skus,
+                        "code_gtins": list(self.codes),
+                    }
+                )
+        return len(orders), issues
+
+    async def poll(self) -> dict[str, Any]:
+        order_count, issues = await self.reserve_new()
 
         pending = self.state.db.execute(
             "SELECT * FROM marked_orders WHERE stage != 'confirmed' ORDER BY order_id"
@@ -191,7 +227,13 @@ class MarkedOrders:
                 await self.process(row)
             except (WBApiError, InputError) as error:
                 reason = error.reason_code if isinstance(error, WBApiError) else error.code
-                issues.append({"order_id": order_id, "reason_code": reason})
+                issues.append(
+                    {
+                        "order_id": order_id,
+                        "reason_code": reason,
+                        "http_status": getattr(error, "status_code", None),
+                    }
+                )
         confirmed = self.state.db.execute(
             "SELECT order_id,supply_name FROM marked_orders "
             "WHERE stage='confirmed' ORDER BY order_id"
@@ -199,7 +241,7 @@ class MarkedOrders:
         return {
             "status": "partial" if issues else "completed",
             "event": "marked_orders",
-            "new_orders": len(orders),
+            "new_orders": order_count,
             "confirmed_orders": [dict(r) for r in confirmed],
             "supplies": [
                 dict(r)
@@ -216,19 +258,24 @@ class MarkedOrders:
         if code is None:
             raise InputError("reserved_code_missing")
         supply_id = await self.supply(row["supply_name"])
-        members = await self.api.supply_orders(supply_id)
-        if order_id not in members:
-            if row["stage"] != "reserved":
+        if row["stage"] == "adding":
+            if order_id not in await self.api.supply_orders(supply_id):
                 raise InputError("order_assignment_unknown")
+            self.state.stage(order_id, "assigned")
+        if row["stage"] == "reserved":
             self.check_inputs()
             self.state.stage(order_id, "adding")
             try:
                 await self.api.add_order(supply_id, order_id)
-            except WBApiError:
+            except WBApiError as error:
+                if error.status_code in (400, 401, 403, 404, 405, 429):
+                    self.state.stage(order_id, "reserved")
+                    raise
                 if order_id not in await self.api.supply_orders(supply_id):
                     raise
-            if order_id not in await self.api.supply_orders(supply_id):
-                raise InputError("order_assignment_unconfirmed")
+            self.state.stage(order_id, "assigned")
+        if await self.api.order_status(order_id) != "confirm":
+            raise InputError("order_assignment_unconfirmed")
         meta = await self.api.get_order_meta(order_id)
         sgtin = meta.get("sgtin")
         if not isinstance(sgtin, dict):
@@ -245,7 +292,10 @@ class MarkedOrders:
         self.state.stage(order_id, "marking")
         try:
             await self.api.set_sgtin(order_id, code)
-        except WBApiError:
+        except WBApiError as error:
+            if error.status_code in (400, 401, 403, 404, 405, 429):
+                self.state.stage(order_id, "assigned")
+                raise
             meta = await self.api.get_order_meta(order_id)
             if meta.get("sgtin", {}).get("value") != [code]:
                 raise
