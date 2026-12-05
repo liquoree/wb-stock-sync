@@ -64,7 +64,9 @@ class _Row:
         )
 
 
-def parse_csv(data: bytes, *, encoding: str = "utf-8-sig") -> CsvReport:
+def parse_csv(
+    data: bytes, *, encoding: str = "utf-8-sig", warehouse: str | None = None
+) -> CsvReport:
     if len(data) > MAX_CSV_BYTES:
         raise InputError("file_too_large")
     if encoding not in ("utf-8", "utf-8-sig"):
@@ -79,8 +81,12 @@ def parse_csv(data: bytes, *, encoding: str = "utf-8-sig") -> CsvReport:
     skipped: set[int] = set()
     rows_read = 0
     try:
-        if next(reader, None) != ["баркод", "остаток"]:
+        header = next(reader, None)
+        multi = header == ["баркод", "склад", "остаток"]
+        if header != ["баркод", "остаток"] and not multi:
             raise InputError("invalid_header")
+        if multi and warehouse is None:
+            raise InputError("warehouse_selection_required")
         while True:
             line = reader.line_num + 1
             fields = next(reader, None)
@@ -89,6 +95,14 @@ def parse_csv(data: bytes, *, encoding: str = "utf-8-sig") -> CsvReport:
             rows_read += 1
             if rows_read > MAX_CSV_ROWS:
                 raise InputError("too_many_rows")
+            if multi:
+                if len(fields) != 3:
+                    raise InputError("invalid_columns")
+                if fields[1] not in ("Основной", "Химки"):
+                    raise InputError("unknown_warehouse")
+                if fields[1] != warehouse:
+                    continue
+                fields = [fields[0], fields[2]]
             barcode = fields[0] if fields else ""
             raw_quantity = fields[1] if len(fields) > 1 else ""
             errors: list[str] = []

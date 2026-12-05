@@ -20,7 +20,50 @@ async def run_preflight(
     event_sink: Callable[[Mapping[str, object]], None] | None = None,
 ) -> dict[str, Any]:
     """Check token-authenticated read access, selected warehouse, and CSV barcode mapping."""
-    snapshot = read_snapshot(settings.stocks_file, stale_after=settings.stale_after)
+    snapshot = (
+        read_snapshot(settings.stocks_file, trusted_sha256=settings.source_sha256)
+        if settings.round_two
+        else read_snapshot(settings.stocks_file, stale_after=settings.stale_after)
+    )
+    if settings.round_two:
+        from wb_stock_sync.application.round_two import WAREHOUSE_NAMES
+
+        async with WBApi(
+            settings,
+            transport=transport,
+            allow_network=allow_network,
+            event_sink=event_sink,
+        ) as api:
+            warehouses = await api.list_warehouses()
+            reports = []
+            for label, name in WAREHOUSE_NAMES.items():
+                matches = [w for w in warehouses if w.name == name]
+                csv_report = parse_csv(snapshot.data, warehouse=label)
+                mapping = await api.resolve_candidates(csv_report.candidates)
+                reports.append(
+                    {
+                        "csv_warehouse": label,
+                        "api_name": name,
+                        "warehouse_id": matches[0].id if len(matches) == 1 else None,
+                        "valid_candidates": len(csv_report.candidates),
+                        "mapped_operations": len(mapping.operations),
+                        "csv_issues": dict(Counter(i.reason_code for i in csv_report.issues)),
+                        "mapping_issues": dict(Counter(i.reason_code for i in mapping.issues)),
+                    }
+                )
+            orders = await api.list_new_orders()
+            return {
+                "status": "ready" if all(r["warehouse_id"] for r in reports) else "blocked",
+                "read_only": True,
+                "warehouses": reports,
+                "available_warehouses": [{"id": w.id, "name": w.name} for w in warehouses],
+                "new_orders": len(orders),
+                "marked_orders": [
+                    {"id": o["id"], "warehouse_id": o.get("warehouseId")}
+                    for o in orders
+                    if o.get("article") in ("TS-0182", "TS-0450")
+                ],
+            }
     csv_report = parse_csv(snapshot.data, encoding=settings.csv_encoding)
     async with WBApi(
         settings,

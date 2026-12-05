@@ -2,12 +2,13 @@
 
 import asyncio
 import math
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -180,6 +181,75 @@ class WBApi:
             seen.add(item_id)
             warehouses.append(Warehouse(item_id, name, office_id))
         return tuple(warehouses)
+
+    async def list_new_orders(self) -> list[dict[str, Any]]:
+        payload = await self._request("marketplace", "GET", "/api/v3/orders/new")
+        if not isinstance(payload, dict) or not isinstance(payload.get("orders"), list):
+            raise WBApiError("orders", "invalid_response_schema")
+        orders = payload["orders"]
+        if any(not isinstance(order, dict) or type(order.get("id")) is not int for order in orders):
+            raise WBApiError("orders", "invalid_response_schema")
+        return cast(list[dict[str, Any]], orders)
+
+    async def list_supplies(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        cursor = 0
+        seen: set[int] = set()
+        for _ in range(1000):
+            payload = await self._request(
+                "marketplace", "GET", f"/api/v3/supplies?limit=1000&next={cursor}"
+            )
+            if not isinstance(payload, dict) or not isinstance(payload.get("supplies"), list):
+                raise WBApiError("supplies", "invalid_response_schema")
+            result.extend(payload["supplies"])
+            next_cursor = payload.get("next", 0)
+            if next_cursor == 0:
+                return result
+            if type(next_cursor) is not int or next_cursor in seen:
+                raise WBApiError("supplies", "invalid_cursor")
+            seen.add(next_cursor)
+            cursor = next_cursor
+        raise WBApiError("supplies", "page_limit_exceeded")
+
+    async def create_supply(self, name: str) -> str:
+        payload = await self._request(
+            "marketplace", "POST", "/api/v3/supplies", json={"name": name}, expected_status=201
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("id"), str):
+            raise WBApiError("supplies", "invalid_response_schema")
+        return cast(str, payload["id"])
+
+    async def supply_orders(self, supply_id: str) -> list[int]:
+        payload = await self._request("marketplace", "GET", f"/api/v3/supplies/{supply_id}/orders")
+        if not isinstance(payload, dict) or not isinstance(payload.get("orders"), list):
+            raise WBApiError("supplies", "invalid_response_schema")
+        ids = [item.get("id") if isinstance(item, dict) else item for item in payload["orders"]]
+        if any(type(item) is not int for item in ids):
+            raise WBApiError("supplies", "invalid_response_schema")
+        return cast(list[int], ids)
+
+    async def add_order(self, supply_id: str, order_id: int) -> None:
+        await self._request(
+            "marketplace",
+            "PATCH",
+            f"/api/v3/supplies/{supply_id}/orders/{order_id}",
+            expected_status=204,
+        )
+
+    async def get_order_meta(self, order_id: int) -> dict[str, Any]:
+        payload = await self._request("marketplace", "GET", f"/api/v3/orders/{order_id}/meta")
+        if not isinstance(payload, dict) or not isinstance(payload.get("meta"), dict):
+            raise WBApiError("meta", "invalid_response_schema")
+        return cast(dict[str, Any], payload["meta"])
+
+    async def set_sgtin(self, order_id: int, code: str) -> None:
+        await self._request(
+            "marketplace",
+            "PUT",
+            f"/api/v3/orders/{order_id}/meta/sgtin",
+            json={"sgtins": [code]},
+            expected_status=204,
+        )
 
     async def resolve_candidates(self, candidates: Sequence[Candidate]) -> MappingReport:
         if not candidates:
@@ -453,7 +523,8 @@ class WBApi:
     ) -> None:
         if self.event_sink is None:
             return
-        content = b"" if response is None else response.content
+        private_response = self.settings.round_two and ("/orders" in path or "/supplies" in path)
+        content = b"" if response is None or private_response else response.content
         limit = 1_000_000
         truncated = len(content) > limit
         text = content[:limit].decode("utf-8", errors="replace")
@@ -501,7 +572,12 @@ class WBApi:
     def _assert_allowlisted(self, api: str, method: str, path: str, payload: object | None) -> None:
         warehouse_id = self.settings.warehouse_id
         allowed = (
-            (api, method, path) == ("marketplace", "GET", "/api/v3/warehouses")
+            (
+                self.settings.round_two
+                and api == "marketplace"
+                and self._round_two_allowed(method, path, payload)
+            )
+            or (api, method, path) == ("marketplace", "GET", "/api/v3/warehouses")
             or (api, method, path) == ("content", "POST", "/content/v2/get/cards/list")
             or (
                 warehouse_id is not None
@@ -541,3 +617,34 @@ class WBApi:
         )
         if not allowed:
             raise WBApiError("request", "method_not_allowlisted")
+
+    @staticmethod
+    def _round_two_allowed(method: str, path: str, payload: object | None) -> bool:
+        if method == "GET" and (
+            path == "/api/v3/orders/new"
+            or re.fullmatch(r"/api/v3/supplies\?limit=1000&next=[0-9]+", path)
+            or re.fullmatch(r"/api/v3/supplies/[A-Za-z0-9-]+/orders", path)
+            or re.fullmatch(r"/api/v3/orders/[1-9][0-9]*/meta", path)
+        ):
+            return payload is None
+        if method == "POST" and path == "/api/v3/supplies":
+            return (
+                isinstance(payload, dict)
+                and set(payload) == {"name"}
+                and isinstance(payload["name"], str)
+                and 1 <= len(payload["name"]) <= 128
+            )
+        if method == "PATCH" and re.fullmatch(
+            r"/api/v3/supplies/[A-Za-z0-9-]+/orders/[1-9][0-9]*", path
+        ):
+            return payload is None
+        if method == "PUT" and re.fullmatch(r"/api/v3/orders/[1-9][0-9]*/meta/sgtin", path):
+            return (
+                isinstance(payload, dict)
+                and set(payload) == {"sgtins"}
+                and isinstance(payload["sgtins"], list)
+                and len(payload["sgtins"]) == 1
+                and isinstance(payload["sgtins"][0], str)
+                and 16 < len(payload["sgtins"][0]) <= 200
+            )
+        return False

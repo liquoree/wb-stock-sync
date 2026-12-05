@@ -16,6 +16,7 @@ from wb_stock_sync.adapters.process_lock import AlreadyRunningError, ProcessLock
 from wb_stock_sync.adapters.repository import RepositoryError, SyncRepository
 from wb_stock_sync.adapters.wb import WBApiError
 from wb_stock_sync.application.preflight import run_preflight
+from wb_stock_sync.application.round_two import run_round_two
 from wb_stock_sync.application.scheduler import run_periodic
 from wb_stock_sync.application.sync import SyncService
 from wb_stock_sync.domain.csv_rules import InputError, parse_csv
@@ -239,6 +240,27 @@ def main(
                     service = SyncService(
                         settings, repository, event_logger, allow_network=not settings.dry_run
                     )
+
+                    if settings.round_two:
+                        if settings.mode != Mode.PERIODIC and not settings.dry_run:
+                            raise ConfigurationError(
+                                "ROUND_TWO: реальный запуск требует MODE=periodic"
+                            )
+
+                        def round_two_display(result: Mapping[str, object]) -> None:
+                            output.write(redactor.json(result) + "\n")
+                            output.flush()
+
+                        asyncio.run(
+                            run_round_two(
+                                settings,
+                                repository,
+                                event_logger,
+                                round_two_display,
+                                allow_network=not settings.dry_run,
+                            )
+                        )
+                        return 0
 
                     def display(result: Mapping[str, object]) -> int:
                         run_id = result.get("id")

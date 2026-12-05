@@ -32,6 +32,7 @@ class Snapshot:
     identity: FileIdentity
     data: bytes = field(repr=False)
     sha256: str
+    trusted_sha256: str | None = None
 
 
 def _identity(path: Path) -> FileIdentity:
@@ -61,7 +62,15 @@ def assert_snapshot_current(
     current = _identity(snapshot.path)
     if current != snapshot.identity:
         raise InputError("source_changed")
-    _fresh(current, now(), stale_after)
+    if snapshot.trusted_sha256 is not None:
+        try:
+            digest = hashlib.sha256(snapshot.path.read_bytes()).hexdigest()
+        except OSError:
+            raise InputError("unreadable_file") from None
+        if digest != snapshot.trusted_sha256:
+            raise InputError("source_changed")
+    else:
+        _fresh(current, now(), stale_after)
 
 
 def read_snapshot(
@@ -71,18 +80,21 @@ def read_snapshot(
     settle_seconds: float = 2.0,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
+    trusted_sha256: str | None = None,
 ) -> Snapshot:
     if stale_after <= 0 or settle_seconds < 0:
         raise InputError("invalid_snapshot_options")
     before = _identity(path)
-    _fresh(before, now(), stale_after)
+    if trusted_sha256 is None:
+        _fresh(before, now(), stale_after)
     if before.size > MAX_CSV_BYTES:
         raise InputError("file_too_large")
     sleep(settle_seconds)
     ready = _identity(path)
     if ready != before:
         raise InputError("unstable_file")
-    _fresh(ready, now(), stale_after)
+    if trusted_sha256 is None:
+        _fresh(ready, now(), stale_after)
     try:
         with path.open("rb") as stream:
             opened = FileIdentity.from_stat(os.fstat(stream.fileno()))
@@ -98,5 +110,10 @@ def read_snapshot(
         raise InputError("file_too_large")
     if after != ready or len(data) != ready.size or _identity(path) != ready:
         raise InputError("unstable_file")
-    _fresh(after, now(), stale_after)
-    return Snapshot(path.absolute(), ready, data, hashlib.sha256(data).hexdigest())
+    digest = hashlib.sha256(data).hexdigest()
+    if trusted_sha256 is not None:
+        if digest != trusted_sha256:
+            raise InputError("source_hash_mismatch")
+    else:
+        _fresh(after, now(), stale_after)
+    return Snapshot(path.absolute(), ready, data, digest, trusted_sha256)

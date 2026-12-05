@@ -45,11 +45,23 @@ class SyncService:
             status = "failed"
             reason: str | None = None
             try:
-                snapshot = read_snapshot(
-                    self.settings.stocks_file, stale_after=self.settings.stale_after
-                )
+                if self.settings.round_two:
+                    snapshot = read_snapshot(
+                        self.settings.stocks_file,
+                        stale_after=self.settings.stale_after,
+                        trusted_sha256=self.settings.source_sha256,
+                    )
+                else:
+                    snapshot = read_snapshot(
+                        self.settings.stocks_file,
+                        stale_after=self.settings.stale_after,
+                    )
                 self.repository.set_source(run_id, snapshot.sha256, snapshot.identity.mtime_ns)
-                csv_report = parse_csv(snapshot.data, encoding=self.settings.csv_encoding)
+                csv_report = parse_csv(
+                    snapshot.data,
+                    encoding=self.settings.csv_encoding,
+                    warehouse=self.settings.warehouse_label,
+                )
                 self.repository.save_csv_report(run_id, csv_report)
                 if self.settings.dry_run:
                     operations = tuple(

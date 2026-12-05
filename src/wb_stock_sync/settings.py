@@ -52,6 +52,10 @@ class Settings:
     marketplace_url: str = MARKETPLACE_URL
     common_url: str = COMMON_URL
     stocks_file: Path = Path("samples/stocks.csv")
+    warehouse_label: str | None = None
+    round_two: bool = False
+    source_sha256: str | None = None
+    marking_file: Path = Path("коды_маркировки.txt")
     sync_interval: int = 60
     stale_after: int = 3600
     max_concurrency: int = 20
@@ -106,6 +110,9 @@ class Settings:
                 raise ConfigurationError(f"{name}: превышен допустимый предел {maximum}")
         if not isinstance(self.mode, Mode) or type(self.dry_run) is not bool:
             raise ConfigurationError("MODE/DRY_RUN: неверный тип настройки")
+        if self.round_two and self.mode != Mode.MONITOR:
+            if not self.source_sha256 or not re.fullmatch(r"[0-9a-f]{64}", self.source_sha256):
+                raise ConfigurationError("ROUND_TWO_STOCKS_SHA256: требуется SHA-256 файла раунда")
         if self.csv_encoding not in ("utf-8", "utf-8-sig"):
             raise ConfigurationError("CSV_ENCODING: допустимы utf-8 или utf-8-sig")
         if self.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
@@ -125,7 +132,11 @@ class Settings:
                 raise ConfigurationError(
                     "WB_TOKEN: требуется непустой токен без пробелов/control chars"
                 )
-            if self.warehouse_id is None and not self._allow_warehouse_discovery:
+            if (
+                self.warehouse_id is None
+                and not self._allow_warehouse_discovery
+                and not self.round_two
+            ):
                 raise ConfigurationError("WB_WAREHOUSE_ID: обязателен для сетевого режима")
 
     @classmethod
@@ -143,6 +154,8 @@ class Settings:
         dry_run = source.get("DRY_RUN", "true").lower()
         if dry_run not in ("true", "false"):
             raise ConfigurationError("DRY_RUN: допустимы true или false")
+        if source.get("ROUND_TWO", "false").lower() not in ("true", "false"):
+            raise ConfigurationError("ROUND_TWO: допустимы true или false")
         return cls(
             mode=mode,
             dry_run=dry_run == "true",
@@ -157,6 +170,9 @@ class Settings:
             marketplace_url=source.get("WB_MARKETPLACE_API_BASE_URL", MARKETPLACE_URL),
             common_url=source.get("WB_COMMON_API_BASE_URL", COMMON_URL),
             stocks_file=_configured_path(source, "STOCKS_FILE_PATH", "samples/stocks.csv"),
+            round_two=source.get("ROUND_TWO", "false").lower() == "true",
+            source_sha256=source.get("ROUND_TWO_STOCKS_SHA256") or None,
+            marking_file=_configured_path(source, "MARKING_FILE_PATH", "коды_маркировки.txt"),
             sync_interval=positive_int(source, "SYNC_INTERVAL_SECONDS", 60),
             stale_after=positive_int(source, "STALE_FILE_AFTER_SECONDS", 3600),
             max_concurrency=positive_int(source, "MAX_CONCURRENCY", 20),
